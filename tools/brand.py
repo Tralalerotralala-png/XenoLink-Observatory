@@ -8,10 +8,10 @@ assets.mkdir(exist_ok=True)
 
 BG = (0, 0, 0, 255)
 CORE_RED = (255, 16, 20, 255)
-HOT_CORE = (255, 92, 74, 255)
-BLOOM_INNER = (255, 8, 12, 185)
-BLOOM_OUTER = (190, 0, 14, 125)
-DIM_TRACE = (130, 8, 12, 175)
+HOT_CORE = (255, 102, 82, 255)
+BLOOM_INNER = (255, 8, 12, 195)
+BLOOM_OUTER = (195, 0, 14, 130)
+DIM_TRACE = (145, 10, 14, 185)
 
 
 def shorten(x1, y1, x2, y2, gap_start, gap_end):
@@ -49,8 +49,8 @@ def apply_auto_gaps(segments, joint_gap, free_gap=0.0, tol=6.0):
     return out
 
 
-def draw_blade_segment(draw, x1, y1, x2, y2, width, color):
-    """Draw a sleek beveled laser-blade segment echoing Yautja segmented glyphs."""
+def draw_blade_segment(draw, x1, y1, x2, y2, width, color, tip_ratio=1.35):
+    """Draw a razor-beveled laser-blade segment echoing Yautja carved glyphs."""
     dx, dy = x2 - x1, y2 - y1
     length = (dx * dx + dy * dy) ** 0.5
     if length < 0.5:
@@ -58,7 +58,7 @@ def draw_blade_segment(draw, x1, y1, x2, y2, width, color):
     ux, uy = dx / length, dy / length
     nx, ny = -uy, ux
     hw = width * 0.5
-    tip = min(hw * 1.15, length * 0.30)
+    tip = min(hw * tip_ratio, length * 0.34)
     pts = [
         (x1, y1),
         (x1 + ux * tip + nx * hw, y1 + uy * tip + ny * hw),
@@ -80,6 +80,7 @@ def render_alien_segments(
     accent_stroke=None,
     bg=True,
     ss=2,
+    tip_ratio=1.35,
 ):
     """Render supersampled glowing red Yautja-style blade segments on obsidian black."""
     w, h = size
@@ -96,22 +97,22 @@ def render_alien_segments(
     hd = ImageDraw.Draw(hot_layer)
 
     main_ss = [(x1 * ss, y1 * ss, x2 * ss, y2 * ss) for (x1, y1, x2, y2) in segments]
-    trimmed = apply_auto_gaps(main_ss, gap * ss, free_gap=0.0, tol=9.0 * ss)
+    trimmed = apply_auto_gaps(main_ss, gap * ss, free_gap=0.0, tol=7.5 * ss)
     for x1, y1, x2, y2 in trimmed:
-        draw_blade_segment(og, x1, y1, x2, y2, stroke * ss * 1.48, BLOOM_OUTER)
-        draw_blade_segment(ig, x1, y1, x2, y2, stroke * ss * 1.12, BLOOM_INNER)
-        draw_blade_segment(cd, x1, y1, x2, y2, stroke * ss, CORE_RED)
-        draw_blade_segment(hd, x1, y1, x2, y2, stroke * ss * 0.28, HOT_CORE)
+        draw_blade_segment(og, x1, y1, x2, y2, stroke * ss * 1.52, BLOOM_OUTER, tip_ratio)
+        draw_blade_segment(ig, x1, y1, x2, y2, stroke * ss * 1.14, BLOOM_INNER, tip_ratio)
+        draw_blade_segment(cd, x1, y1, x2, y2, stroke * ss, CORE_RED, tip_ratio)
+        draw_blade_segment(hd, x1, y1, x2, y2, stroke * ss * 0.28, HOT_CORE, tip_ratio)
 
     if accent_segments:
-        a_stroke = (accent_stroke if accent_stroke is not None else stroke * 0.36) * ss
+        a_stroke = (accent_stroke if accent_stroke is not None else stroke * 0.34) * ss
         acc_ss = [
             (x1 * ss, y1 * ss, x2 * ss, y2 * ss) for (x1, y1, x2, y2) in accent_segments
         ]
-        acc_trimmed = apply_auto_gaps(acc_ss, gap * 0.6 * ss, free_gap=0.0, tol=8.0 * ss)
+        acc_trimmed = apply_auto_gaps(acc_ss, gap * 0.55 * ss, free_gap=0.0, tol=7.0 * ss)
         for sx1, sy1, sx2, sy2 in acc_trimmed:
-            draw_blade_segment(og, sx1, sy1, sx2, sy2, a_stroke * 1.7, (150, 0, 10, 105))
-            draw_blade_segment(cd, sx1, sy1, sx2, sy2, a_stroke, DIM_TRACE)
+            draw_blade_segment(og, sx1, sy1, sx2, sy2, a_stroke * 1.75, (155, 0, 12, 110), tip_ratio)
+            draw_blade_segment(cd, sx1, sy1, sx2, sy2, a_stroke, DIM_TRACE, tip_ratio)
 
     out = Image.alpha_composite(base, outer_glow.filter(ImageFilter.GaussianBlur(glow_radius * ss)))
     out = Image.alpha_composite(
@@ -122,7 +123,7 @@ def render_alien_segments(
     return out.resize((w, h), Image.Resampling.LANCZOS)
 
 
-def blade_polygon_svg(x1, y1, x2, y2, width):
+def blade_polygon_svg(x1, y1, x2, y2, width, tip_ratio=1.35):
     dx, dy = x2 - x1, y2 - y1
     length = (dx * dx + dy * dy) ** 0.5
     if length < 0.5:
@@ -130,7 +131,7 @@ def blade_polygon_svg(x1, y1, x2, y2, width):
     ux, uy = dx / length, dy / length
     nx, ny = -uy, ux
     hw = width * 0.5
-    tip = min(hw * 1.15, length * 0.30)
+    tip = min(hw * tip_ratio, length * 0.34)
     pts = [
         (x1, y1),
         (x1 + ux * tip + nx * hw, y1 + uy * tip + ny * hw),
@@ -142,8 +143,8 @@ def blade_polygon_svg(x1, y1, x2, y2, width):
     return " ".join(f"{px:.1f},{py:.1f}" for px, py in pts)
 
 
-def write_svg(path, w, h, segments, stroke, gap, accent_segments=(), accent_stroke=None):
-    trimmed = apply_auto_gaps(segments, gap, free_gap=0.0, tol=9.0)
+def write_svg(path, w, h, segments, stroke, gap, accent_segments=(), accent_stroke=None, tip_ratio=1.35):
+    trimmed = apply_auto_gaps(segments, gap, free_gap=0.0, tol=7.5)
     lines = [
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}">',
         "  <defs>",
@@ -156,23 +157,23 @@ def write_svg(path, w, h, segments, stroke, gap, accent_segments=(), accent_stro
         f'  <rect width="{w}" height="{h}" fill="#000000"/>',
     ]
     if accent_segments:
-        a_stroke = accent_stroke if accent_stroke is not None else stroke * 0.36
-        acc_trimmed = apply_auto_gaps(accent_segments, gap * 0.6, free_gap=0.0, tol=8.0)
-        lines.append('  <g fill="#82080c" opacity="0.72">')
+        a_stroke = accent_stroke if accent_stroke is not None else stroke * 0.34
+        acc_trimmed = apply_auto_gaps(accent_segments, gap * 0.55, free_gap=0.0, tol=7.0)
+        lines.append('  <g fill="#910a0e" opacity="0.74">')
         for x1, y1, x2, y2 in acc_trimmed:
-            poly = blade_polygon_svg(x1, y1, x2, y2, a_stroke)
+            poly = blade_polygon_svg(x1, y1, x2, y2, a_stroke, tip_ratio)
             if poly:
                 lines.append(f'    <polygon points="{poly}"/>')
         lines.append("  </g>")
     lines.append('  <g fill="#ff1014" filter="url(#glow-outer)">')
     for x1, y1, x2, y2 in trimmed:
-        poly = blade_polygon_svg(x1, y1, x2, y2, stroke)
+        poly = blade_polygon_svg(x1, y1, x2, y2, stroke, tip_ratio)
         if poly:
             lines.append(f'    <polygon points="{poly}"/>')
     lines.append("  </g>")
-    lines.append('  <g fill="#ff5c4a" opacity="0.72">')
+    lines.append('  <g fill="#ff6652" opacity="0.75">')
     for x1, y1, x2, y2 in trimmed:
-        poly = blade_polygon_svg(x1, y1, x2, y2, stroke * 0.28)
+        poly = blade_polygon_svg(x1, y1, x2, y2, stroke * 0.28, tip_ratio)
         if poly:
             lines.append(f'    <polygon points="{poly}"/>')
     lines.append("  </g>")
@@ -182,9 +183,8 @@ def write_svg(path, w, h, segments, stroke, gap, accent_segments=(), accent_stro
 
 # =============================================================================
 # EMBLEM (mark.png, mark.svg, xenolink.ico)
-# Pure Yautja-inspired symmetrical alien sigil built strictly from 0°/45°/90°
-# razor-spaced crimson blade segments (resembling the stacked rune centerpiece
-# and forked Y/X glyph grammar of the reference chart).
+# Symmetrical Yautja-inspired crimson alien sigil built strictly from razor
+# blade segments with detached chevron forks and reticle corner brackets.
 # =============================================================================
 MARK_W, MARK_H = 1024, 1024
 U = 84.0
@@ -202,24 +202,24 @@ def mseg(x1, y1, x2, y2):
 
 
 mark_segments = [
-    # --- Central hollow alien diamond core ---
+    # Central hollow alien diamond core
     mseg(0.0, -1.55, -1.55, 0.0),
     mseg(0.0, -1.55, 1.55, 0.0),
     mseg(-1.55, 0.0, 0.0, 1.55),
     mseg(1.55, 0.0, 0.0, 1.55),
-    # --- Four outer diagonal X-blades (cleanly separated from core & tridents) ---
+    # Four outer diagonal X-blades
     mseg(-1.60, -1.60, -3.50, -3.50),
     mseg(1.60, -1.60, 3.50, -3.50),
     mseg(-1.60, 1.60, -3.50, 3.50),
     mseg(1.60, 1.60, 3.50, 3.50),
-    # --- Upper & lower forked Y-crown/tail prongs (clean detached Yautja chevrons) ---
+    # Upper & lower forked Y-crown/tail prongs
     mseg(0.0, -1.55, 0.0, -4.35),
     mseg(0.0, 1.55, 0.0, 4.35),
     mseg(-1.82, -4.25, -0.44, -2.87),
     mseg(1.82, -4.25, 0.44, -2.87),
     mseg(-1.82, 4.25, -0.44, 2.87),
     mseg(1.82, 4.25, 0.44, 2.87),
-    # --- Left & right horizontal wing bars with clean detached V-spurs ---
+    # Left & right horizontal wing bars with detached V-spurs
     mseg(-1.55, 0.0, -4.35, 0.0),
     mseg(1.55, 0.0, 4.35, 0.0),
     mseg(-4.25, -1.82, -2.87, -0.44),
@@ -228,7 +228,6 @@ mark_segments = [
     mseg(4.25, 1.82, 2.87, 0.44),
 ]
 
-# Delicate angular corner reticle brackets framing the sigil (mirrors wordmark)
 mark_accents = [
     mseg(-4.95, -3.55, -4.95, -4.95),
     mseg(-4.95, -4.95, -3.55, -4.95),
@@ -269,95 +268,90 @@ write_svg(
 
 # =============================================================================
 # WORDMARK (wordmark.png, wordmark.svg)
-# Spells "XEN0LINK" — every glyph built strictly from sharp segmented 0°/45°/90°
-# Yautja-inspired blade bars. Replaces '1' with an unmistakable alien segmented
-# 'I' (split central spine + balanced split top/bottom horizontal blade serifs),
-# and keeps the slashed octagonal digital-watch '0'. Auto-gaps keep every outer
-# blade tip razor-sharp with zero stub dots.
-# Cell coordinates: x in [0..10], y in [0..20].
+# Redesigned Yautja-alphabet-inspired alien blade typography spelling XEN0LINK.
+# Moves away from boxy 7-segment clock lines toward steep raked spears, forked
+# Predator chevrons, diamond/pointed apexes, and razor-tapered terminals.
+# Completely removes the stubby upturned hook on 'L' — replaced with a sleek
+# Yautja spear spine + top crown tick + razor-swept horizontal blade foot.
+# Cell coordinates: x in [0..11], y in [0..20].
 # =============================================================================
 GLYPHS = {
+    # Twin intersecting predator blades with sharp V-crown notch & open waist
     "X": [
-        (0, 0, 5, 10),
-        (10, 0, 5, 10),
-        (0, 20, 5, 10),
-        (10, 20, 5, 10),
+        (0.0, 0.0, 4.2, 8.8),
+        (10.6, 0.0, 6.4, 8.8),
+        (0.0, 20.0, 4.2, 11.2),
+        (10.6, 20.0, 6.4, 11.2),
+        # Central floating laser bar echoing Yautja countdown runes
+        (3.4, 10.0, 7.2, 10.0),
     ],
+    # Raked alien chevron spine + aggressive fang-swept arms + detached center shard
     "E": [
-        # Beveled Yautja left corners matching '0', crisp split spine, floating center blade
-        (0, 4.0, 4.0, 0),
-        (4.0, 0, 10, 0),
-        (0, 4.0, 0, 10),
-        (0, 10, 0, 16.0),
-        (0, 16.0, 4.0, 20),
-        (4.0, 20, 10, 20),
-        (1.6, 10, 8.2, 10),
+        (2.8, 0.0, 0.0, 9.2),
+        (0.0, 10.8, 2.8, 20.0),
+        (2.8, 0.0, 10.4, 0.0),
+        (2.8, 20.0, 10.4, 20.0),
+        (2.2, 10.0, 8.6, 10.0),
+        # Angular top/bottom Yautja slash tips
+        (10.4, 0.0, 9.0, 3.0),
+        (10.4, 20.0, 9.0, 17.0),
     ],
+    # Sharp raked twin-spear N with clean split diagonal slash (no stub dots)
     "N": [
-        (0, 20, 0, 10),
-        (0, 10, 0, 0),
-        (0, 0, 5, 10),
-        (5, 10, 10, 20),
-        (10, 20, 10, 10),
-        (10, 10, 10, 0),
+        (0.4, 20.0, 0.4, 10.8),
+        (0.4, 9.2, 0.4, 0.0),
+        (0.4, 0.0, 5.0, 9.0),
+        (5.8, 11.0, 10.4, 20.0),
+        (10.4, 20.0, 10.4, 10.8),
+        (10.4, 9.2, 10.4, 0.0),
     ],
+    # Pointed Yautja diamond-hexagonal zero with fierce diagonal slash
     "0": [
-        # Octagonal Yautja-cut zero with crisp diagonal slash
-        (0, 4.0, 4.0, 0),
-        (4.0, 0, 6.0, 0),
-        (6.0, 0, 10, 4.0),
-        (10, 4.0, 10, 16.0),
-        (10, 16.0, 6.0, 20),
-        (6.0, 20, 4.0, 20),
-        (4.0, 20, 0, 16.0),
-        (0, 16.0, 0, 4.0),
-        (2.0, 14.0, 8.0, 6.0),
+        (5.3, 0.0, 0.4, 6.2),
+        (5.3, 0.0, 10.2, 6.2),
+        (0.4, 6.2, 0.4, 13.8),
+        (10.2, 6.2, 10.2, 13.8),
+        (0.4, 13.8, 5.3, 20.0),
+        (10.2, 13.8, 5.3, 20.0),
+        (2.4, 13.8, 8.2, 6.2),
     ],
+    # Redesigned alien Yautja 'L': clean tall split spear spine + sharp crown
+    # barb + crisp horizontal razor blade foot — zero stub dots, zero hook!
     "L": [
-        (0, 0, 0, 10),
-        (0, 10, 0, 16.0),
-        (0, 16.0, 4.0, 20),
-        (4.0, 20, 10, 20),
-        (10, 20, 10, 15.6),
+        (1.0, 0.0, 1.0, 9.4),
+        (1.0, 10.6, 1.0, 20.0),
+        (1.0, 0.0, 4.6, 2.8),
+        (1.0, 20.0, 10.2, 20.0),
     ],
+    # Tall Yautja gauntlet rune 'I': split blade spine + sharp angled V-serifs
     "I": [
-        # Clean alien segmented 'I': split vertical spine + full-width split caps
-        (4.2, 0, 4.2, 10),
-        (4.2, 10, 4.2, 20),
-        (0.0, 0, 4.2, 0),
-        (4.2, 0, 8.4, 0),
-        (0.0, 20, 4.2, 20),
-        (4.2, 20, 8.4, 20),
+        (4.5, 0.6, 4.5, 9.2),
+        (4.5, 10.8, 4.5, 19.4),
+        (0.5, 2.2, 4.5, 0.0),
+        (4.5, 0.0, 8.5, 2.2),
+        (0.5, 17.8, 4.5, 20.0),
+        (4.5, 20.0, 8.5, 17.8),
     ],
+    # Aggressive mandible 'K': split spear spine + detached twin angled claw blades
     "K": [
-        (0, 0, 0, 10),
-        (0, 10, 0, 20),
-        (0, 10, 10, 0),
-        (0, 10, 10, 20),
+        (0.6, 0.0, 0.6, 9.2),
+        (0.6, 10.8, 0.6, 20.0),
+        (2.2, 9.2, 10.4, 0.0),
+        (2.2, 10.8, 10.4, 20.0),
     ],
 }
-
-# Clean up '0' top/bottom flats so they don't collapse into dots (use direct 45° corners!).
-GLYPHS["0"] = [
-    (0, 4.4, 4.4, 0),
-    (5.6, 0, 10, 4.4),
-    (10, 4.4, 10, 15.6),
-    (10, 15.6, 5.6, 20),
-    (4.4, 20, 0, 15.6),
-    (0, 15.6, 0, 4.4),
-    (2.1, 14.0, 7.9, 6.0),
-]
 
 WORD = "XEN0LINK"
-SCALE = 8.0
+SCALE = 8.4
 GLYPH_W = {
-    "I": 8.4,
+    "I": 9.0,
+    "L": 10.2,
 }
-GLYPH_GAP = 4.6
-PAD_X = 96.0
-PAD_Y = 74.0
+GLYPH_GAP = 4.2
+PAD_X = 92.0
+PAD_Y = 72.0
 
-total_units = sum(GLYPH_W.get(ch, 10.0) for ch in WORD) + GLYPH_GAP * (len(WORD) - 1)
+total_units = sum(GLYPH_W.get(ch, 10.6) for ch in WORD) + GLYPH_GAP * (len(WORD) - 1)
 wm_w = int(round(PAD_X * 2 + total_units * SCALE))
 wm_h = int(round(PAD_Y * 2 + 20.0 * SCALE))
 
@@ -370,34 +364,37 @@ for ch in WORD:
         wm_segments.append(
             (ox + x1 * SCALE, oy + y1 * SCALE, ox + x2 * SCALE, oy + y2 * SCALE)
         )
-    cursor += GLYPH_W.get(ch, 10.0) + GLYPH_GAP
+    cursor += GLYPH_W.get(ch, 10.6) + GLYPH_GAP
 
-# Cohesive Yautja angular framing brackets + broken top/bottom telemetry rails
+# Sleek Yautja gauntlet framing brackets + asymmetric telemetry rails
 wm_accents = [
-    (34, PAD_Y - 10, 56, PAD_Y - 32),
-    (34, PAD_Y - 10, 34, PAD_Y + 46),
-    (34, wm_h - PAD_Y + 10, 56, wm_h - PAD_Y + 32),
-    (34, wm_h - PAD_Y + 10, 34, wm_h - PAD_Y - 46),
-    (wm_w - 34, PAD_Y - 10, wm_w - 56, PAD_Y - 32),
-    (wm_w - 34, PAD_Y - 10, wm_w - 34, PAD_Y + 46),
-    (wm_w - 34, wm_h - PAD_Y + 10, wm_w - 56, wm_h - PAD_Y + 32),
-    (wm_w - 34, wm_h - PAD_Y + 10, wm_w - 34, wm_h - PAD_Y - 46),
-    (PAD_X, 26, wm_w * 0.36, 26),
-    (wm_w * 0.64, 26, wm_w - PAD_X, 26),
-    (PAD_X, wm_h - 26, wm_w * 0.36, wm_h - 26),
-    (wm_w * 0.64, wm_h - 26, wm_w - PAD_X, wm_h - 26),
+    (30, PAD_Y - 12, 54, PAD_Y - 34),
+    (30, PAD_Y - 12, 30, PAD_Y + 50),
+    (30, wm_h - PAD_Y + 12, 54, wm_h - PAD_Y + 34),
+    (30, wm_h - PAD_Y + 12, 30, wm_h - PAD_Y - 50),
+    (wm_w - 30, PAD_Y - 12, wm_w - 54, PAD_Y - 34),
+    (wm_w - 30, PAD_Y - 12, wm_w - 30, PAD_Y + 50),
+    (wm_w - 30, wm_h - PAD_Y + 12, wm_w - 54, wm_h - PAD_Y + 34),
+    (wm_w - 30, wm_h - PAD_Y + 12, wm_w - 30, wm_h - PAD_Y - 50),
+    (PAD_X, 24, wm_w * 0.34, 24),
+    (wm_w * 0.48, 24, wm_w * 0.52, 24),
+    (wm_w * 0.66, 24, wm_w - PAD_X, 24),
+    (PAD_X, wm_h - 24, wm_w * 0.34, wm_h - 24),
+    (wm_w * 0.48, wm_h - 24, wm_w * 0.52, wm_h - 24),
+    (wm_w * 0.66, wm_h - 24, wm_w - PAD_X, wm_h - 24),
 ]
 
 wm_img = render_alien_segments(
     (wm_w, wm_h),
     wm_segments,
-    stroke=10.5,
-    gap=6.4,
+    stroke=10.8,
+    gap=5.6,
     glow_radius=10,
     accent_segments=wm_accents,
     accent_stroke=3.2,
     bg=True,
     ss=2,
+    tip_ratio=1.55,
 )
 wm_img.save(assets / "wordmark.png")
 write_svg(
@@ -405,11 +402,12 @@ write_svg(
     wm_w,
     wm_h,
     wm_segments,
-    stroke=10.5,
-    gap=6.4,
+    stroke=10.8,
+    gap=5.6,
     accent_segments=wm_accents,
     accent_stroke=3.2,
+    tip_ratio=1.55,
 )
 print(
-    f"Generated refined Yautja-inspired mark.png, mark.svg, xenolink.ico, wordmark.png ({wm_w}x{wm_h}), wordmark.svg"
+    f"Generated upgraded Yautja mark.png, mark.svg, xenolink.ico, wordmark.png ({wm_w}x{wm_h}), wordmark.svg"
 )

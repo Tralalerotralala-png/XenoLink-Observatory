@@ -33,37 +33,89 @@ fn main() {
     match cmd {
         "gui" => {
             use std::io::Write;
-            let mut child = std::process::Command::new("python")
+            let exe_path = match env::current_exe() {
+                Ok(p) => p,
+                Err(e) => fail_exit(format!("Cannot locate XenoLink executable: {e}")),
+            };
+            let mut child = match std::process::Command::new("python")
                 .args(["-P", "-X", "utf8", "-"])
-                .arg(env::current_exe().expect("Cannot locate XenoLink"))
+                .arg(exe_path)
                 .stdin(std::process::Stdio::piped())
                 .spawn()
-                .expect("Python 3.11+ with Tk, Pillow and psutil required");
-            let mut pipe = child.stdin.take().unwrap();
-            writeln!(pipe, "embedded = {{'mark.png':bytes({:?}), 'wordmark.png':bytes({:?})}}",
-                     include_bytes!("../assets/mark.png"), include_bytes!("../assets/wordmark.png")).unwrap();
-            pipe.write_all(include_bytes!("gui.py")).expect("GUI startup failed");
+            {
+                Ok(c) => c,
+                Err(e) => fail_exit(format!(
+                    "Python 3.11+ with Tk, Pillow, and psutil is required to launch the GUI ({e})"
+                )),
+            };
+            let mut pipe = match child.stdin.take() {
+                Some(p) => p,
+                None => fail_exit("GUI startup failed: unable to open stdin pipe to Python".into()),
+            };
+            if let Err(e) = writeln!(
+                pipe,
+                "embedded = {{'mark.png':bytes({:?}), 'wordmark.png':bytes({:?}), 'anomaly.wav':bytes({:?})}}",
+                include_bytes!("../assets/mark.png"),
+                include_bytes!("../assets/wordmark.png"),
+                include_bytes!("../assets/anomaly.wav")
+            ) {
+                fail_exit(format!("GUI startup failed while transferring assets: {e}"));
+            }
+            if let Err(e) = pipe.write_all(include_bytes!("gui.py")) {
+                fail_exit(format!("GUI startup failed while launching interface: {e}"));
+            }
             drop(pipe);
-            let status = child.wait().expect("Cannot wait for GUI");
+            let status = match child.wait() {
+                Ok(s) => s,
+                Err(e) => fail_exit(format!("Cannot wait for GUI process: {e}")),
+            };
             if !status.success() {
-                std::process::exit(1);
+                std::process::exit(status.code().unwrap_or(1));
             }
         }
         "live" => {
-            let status = std::process::Command::new("python")
+            let status = match std::process::Command::new("python")
                 .args(["-I", "-c", include_str!("live.py")])
                 .args(&args[2..])
                 .status()
-                .expect("Python 3.11+ required for solar monitoring");
+            {
+                Ok(s) => s,
+                Err(e) => fail_exit(format!(
+                    "Python 3.11+ is required for solar monitoring ({e})"
+                )),
+            };
             if !status.success() {
-                std::process::exit(1);
+                std::process::exit(status.code().unwrap_or(1));
             }
         }
         "voyager" => {
-            let status = std::process::Command::new("uv")
-                .args(["run", "--no-project", "--isolated", "--with", "h5py==3.16.0", "--with", "hdf5plugin==7.1.0", "--with", "numpy==2.5.5", "python", "-I", "-c", include_str!("voyager.py")])
-                .args(&args[2..]).status().expect("uv required for Voyager HDF5");
-            if !status.success() { std::process::exit(1); }
+            let status = match std::process::Command::new("uv")
+                .args([
+                    "run",
+                    "--no-project",
+                    "--isolated",
+                    "--with",
+                    "h5py==3.16.0",
+                    "--with",
+                    "hdf5plugin==7.1.0",
+                    "--with",
+                    "numpy==2.5.5",
+                    "python",
+                    "-I",
+                    "-c",
+                    include_str!("voyager.py"),
+                ])
+                .args(&args[2..])
+                .status()
+            {
+                Ok(s) => s,
+                Err(e) => fail_exit(format!(
+                    "uv is required for Voyager HDF5 replay ({e})"
+                )),
+            };
+            if !status.success() {
+                std::process::exit(status.code().unwrap_or(1));
+            }
         }
         "help" | "--help" | "-h" => print_usage(),
         "seti-scan" => run_seti_scan(&args[2..]),

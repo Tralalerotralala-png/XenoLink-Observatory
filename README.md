@@ -69,4 +69,4 @@ The replay masks five center bins, tracks the strongest remaining bin per frame 
 
 ## License
 
-XenoLink source is available under the [MIT License](LICENSE). Bundled components retain their own licenses. See `ThirdPartyNotices.txt` in the release.
+XenoLink source is available under the [MIT + NO CLAUDE License (`MITNC-1.0`)](LICENSE) — permissive MIT-style terms for everyone except Anthropic, PBC. Bundled components retain their own licenses. See `ThirdPartyNotices.txt` in the release.

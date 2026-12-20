@@ -14,4 +14,17 @@ jobs:
         with:
           components: clippy
       - run: cargo test --locked
-      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --all-targets --locked -- -D warnings
+
+  python-smoke:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: python -m pip install --upgrade pip Pillow psutil
+      - run: python -m py_compile src/gui.py src/live.py src/voyager.py src/windows.py tools/brand.py tools/notices.py tests/desktop.py
+      - run: cargo build --release --locked
+      - run: python -B tests/desktop.py
