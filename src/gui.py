@@ -1,15 +1,16 @@
-"""XenoLink desktop observatory — XCOM: Enemy Within tactical Geoscape & command deck.
+"""XenoLink desktop observatory — Real space-weather telemetry, live hardware drivers & Geoscape.
 Runs with python -P or through xenolink gui.
 """
 
+import ctypes
 import datetime as dt
 import io
 import json
 import math
 import os
 import queue
-import random
 import re
+import statistics
 import subprocess as sp
 import sys
 import threading
@@ -40,6 +41,29 @@ def brand(name):
     return Image.open(io.BytesIO(asset_bytes(name)))
 
 
+def apply_dark_titlebar(win):
+    """Apply Windows 11/10 dark obsidian title bar & border via DWM API."""
+    if sys.platform != "win32":
+        return
+    try:
+        win.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(win.winfo_id()) or win.winfo_id()
+        dwm = ctypes.windll.dwmapi.DwmSetWindowAttribute
+        dark = ctypes.c_int(1)
+        rc = dwm(hwnd, 20, ctypes.byref(dark), ctypes.sizeof(dark))
+        if rc != 0:
+            dwm(hwnd, 19, ctypes.byref(dark), ctypes.sizeof(dark))
+        # COLORREF is 0x00BBGGRR
+        cap = ctypes.c_int(0x00100B06)   # #060b10
+        txt = ctypes.c_int(0x00FAF4E9)   # #e9f4fa
+        bdr = ctypes.c_int(0x004C3A1E)   # #1e3a4c
+        dwm(hwnd, 35, ctypes.byref(cap), ctypes.sizeof(cap))
+        dwm(hwnd, 36, ctypes.byref(txt), ctypes.sizeof(txt))
+        dwm(hwnd, 34, ctypes.byref(bdr), ctypes.sizeof(bdr))
+    except Exception:
+        pass
+
+
 def _draw_blade(canvas, x1, y1, x2, y2, width, color, tip_ratio=1.35):
     """Draw a beveled Yautja laser-blade polygon on a Tk Canvas."""
     dx, dy = x2 - x1, y2 - y1
@@ -61,9 +85,21 @@ def _draw_blade(canvas, x1, y1, x2, y2, width, color, tip_ratio=1.35):
     canvas.create_polygon(*pts, fill=color, outline="")
 
 
+def flare_class(flux):
+    if flux >= 1e-4:
+        return f"X{flux / 1e-4:.1f}"
+    if flux >= 1e-5:
+        return f"M{flux / 1e-5:.1f}"
+    if flux >= 1e-6:
+        return f"C{flux / 1e-6:.1f}"
+    if flux >= 1e-7:
+        return f"B{flux / 1e-7:.1f}"
+    return f"A{flux / 1e-8:.1f}"
+
+
 HOME = Path.home() / "Documents" / "XenoLink"
 
-# XCOM: Enemy Within Geoscape / Situation Room palette
+# Tactical dark obsidian palette
 BG = "#060b10"
 PANEL = "#0b141d"
 PANEL_ALT = "#0f1c28"
@@ -79,55 +115,59 @@ MINT = "#4cf0a8"
 RED = "#ff5252"
 FONT = "Segoe UI"
 MONO = "Consolas"
-FEEDS = ("primary", "secondary", "SDO")
+
+FEEDS = ("primary", "secondary", "SDO", "kp", "proton", "mag")
+SOLAR_CORE_FEEDS = ("primary", "secondary", "SDO")
 
 TOOLS = {
     "voyager": (
         "Voyager 1",
-        "Replay Berkeley’s archived spacecraft signal. Choose the original HDF5 file or download 50.5 MB from Berkeley SETI’s GitHub archive.",
+        "Replay Berkeley’s archived spacecraft signal (SHA-256 verified HDF5). Choose a local file or download 50.5 MB from Berkeley SETI.",
     ),
     "seti-scan": (
         "SETI scan",
-        "Synthetic radio signals. The target is a label. Change the signal threshold to see which candidates survive.",
+        "Real narrowband search via RTL-TCP SDR, cu8 I/Q file, or hits CSV — or synthetic simulation when no live input is supplied.",
     ),
     "field-watch": (
         "Field watch",
-        "Simulated sensor fusion. Test how aircraft and carbon monoxide readings affect classification.",
+        "Real ADS-B dump1090 check and multi-sensor CSV telemetry fusion — or synthetic simulation when no live input is supplied.",
     ),
     "entropy-epoch": (
         "Entropy trials",
-        "Compare simulated bits or local timing jitter in paired trials. Neither mode uses a quantum device.",
+        "Run paired entropy trials using live OS CSPRNG (BCryptGenRandom), CPU timing jitter, hardware device file, or PRNG simulation.",
     ),
-    "sandbox-test": ("Sandbox", "Exercise the simulated VM limits and approval gate."),
+    "sandbox-test": (
+        "Sandbox",
+        "Execute custom SKI payload bits or optional optical TCP link, or run the built-in VM limit & approval-gate simulation.",
+    ),
     "null-manifold": (
         "Null manifold",
-        "Compare synthetic signal recovery under drift and frequency hopping.",
+        "Train the β-VAE null manifold on real background/candidate CSV matrices, or run the synthetic hopping-drift benchmark.",
     ),
     "entangled-litmus": (
         "Bell witness",
-        "Compare simulated correlations and a CHSH witness.",
+        "Compute Bell-CHSH S witness from a real trials CSV, or run the synthetic PAP vs. DAT litmus demonstration.",
     ),
     "unitary-veto": (
         "Resolution veto",
-        "Test simulated denoising and blended sources.",
+        "Run unitary phase-preserving denoising and catalog cross-match on real CSVs, or run the synthetic WISE/VLASS demo.",
     ),
     "quarantine-test": (
         "Quarantine",
-        "Exercise the example payload and mock approval quorum. All approvals here are simulated.",
+        "Screen a real payload file with zero-semantics metrics (H, LZ77, Zipf, periodicity), or run the example payload.",
     ),
     "neuro-loop": (
         "Neuro loop",
-        "Simulated blinded sessions and telemetry checks. No device is connected.",
+        "Evaluate blinded observation telemetry CSV, or run the synthetic sham-blinded demonstration.",
     ),
     "demo": (
-        "Full demo",
-        "Run all built-in simulations. All detections, approvals and observations in this demo are synthetic.",
+        "Sim suite",
+        "Run all 9 built-in verification simulations. All detections and numbers in this suite are synthetic (never trigger live alarms).",
     ),
 }
 
 # Simplified continent polylines (lat, lon in degrees) for orthographic 3D globe
 CONTINENTS = [
-    # North America
     [
         (70, -162), (71, -140), (69, -120), (65, -95), (60, -80), (54, -57),
         (46, -60), (42, -70), (35, -75), (25, -80), (29, -85), (29, -95),
@@ -135,36 +175,29 @@ CONTINENTS = [
         (20, -105), (24, -110), (32, -117), (40, -124), (49, -125), (56, -135),
         (60, -148), (58, -162), (65, -168), (70, -162),
     ],
-    # Greenland
     [
         (60, -45), (65, -38), (75, -18), (82, -25), (82, -55), (75, -68),
         (67, -53), (60, -45),
     ],
-    # South America
     [
         (11, -74), (10, -62), (4, -52), (-2, -40), (-9, -35), (-18, -39),
         (-25, -48), (-35, -53), (-44, -64), (-54, -67), (-55, -72), (-46, -75),
         (-33, -72), (-18, -71), (-5, -81), (5, -77), (11, -74),
     ],
-    # Europe
     [
         (36, -9), (43, -9), (48, -4), (51, 2), (55, 8), (58, 6), (64, 10),
         (70, 20), (70, 30), (66, 40), (60, 30), (54, 24), (46, 30), (41, 28),
         (38, 24), (40, 18), (44, 12), (40, 16), (38, 13), (44, 8), (43, 3),
         (36, -5), (36, -9),
     ],
-    # UK
     [(50, -5), (53, -3), (58, -5), (58, -2), (53, 1), (50, 0), (50, -5)],
-    # Africa
     [
         (35, -6), (36, 10), (32, 15), (31, 32), (22, 37), (12, 44), (11, 51),
         (2, 45), (-10, 40), (-24, 35), (-34, 24), (-34, 18), (-22, 14),
         (-12, 13), (-3, 9), (5, 9), (5, -4), (10, -15), (20, -17), (30, -10),
         (35, -6),
     ],
-    # Madagascar
     [(-12, 49), (-18, 49), (-25, 47), (-25, 44), (-16, 46), (-12, 49)],
-    # Asia
     [
         (41, 28), (46, 38), (55, 45), (66, 40), (70, 60), (73, 95), (72, 135),
         (67, 175), (60, 165), (54, 142), (45, 136), (38, 129), (32, 121),
@@ -172,23 +205,18 @@ CONTINENTS = [
         (16, 81), (8, 77), (20, 72), (25, 62), (24, 57), (13, 44), (22, 38),
         (31, 33), (36, 36), (41, 28),
     ],
-    # Japan
     [(31, 130), (35, 136), (38, 140), (43, 145), (44, 141), (36, 133), (31, 130)],
-    # Australia
     [
         (-12, 131), (-14, 136), (-12, 142), (-20, 149), (-28, 153), (-37, 150),
         (-38, 141), (-33, 135), (-34, 115), (-22, 114), (-16, 123), (-12, 131),
     ],
-    # New Zealand
     [(-35, 173), (-41, 175), (-46, 168), (-42, 171), (-35, 173)],
-    # Antarctica (partial visible rim)
     [
         (-72, -180), (-70, -120), (-72, -65), (-68, -20), (-70, 30), (-68, 90),
         (-71, 150), (-72, 180),
     ],
 ]
 
-# Tactical observatory / DSN / telemetry stations plotted on the globe
 STATIONS = [
     ("GBT", "Green Bank", 38.43, -79.84, CYAN),
     ("SWPC", "NOAA Boulder", 40.01, -105.27, GOLD),
@@ -204,6 +232,7 @@ STATIONS = [
 
 TOOL_LINKS = {
     "demo": [("GBT", "SWPC"), ("GBT", "PKES"), ("DSN-G", "DSN-M"), ("DSN-M", "DSN-C"), ("SDO", "ALMA"), ("JODRL", "GBT")],
+    "live": [("SWPC", "SDO"), ("SDO", "GBT"), ("SWPC", "JODRL")],
     "seti-scan": [("GBT", "PKES"), ("GBT", "JODRL"), ("PKES", "AREC")],
     "field-watch": [("SWPC", "ALMA"), ("ALMA", "DSN-G"), ("DSN-G", "SWPC")],
     "voyager": [("DSN-G", "DSN-M"), ("DSN-M", "DSN-C"), ("DSN-C", "DSN-G")],
@@ -216,17 +245,18 @@ TOOL_LINKS = {
     "neuro-loop": [("SDO", "JODRL"), ("DSN-M", "ALMA")],
 }
 
+# Clearly separated REAL/LIVE vs LAB/SIM quick actions
 QUICK_ACTIONS = [
-    ("demo", "▶ FULL DEMO", True),
-    ("seti-scan", "◈ SETI SCAN", False),
-    ("field-watch", "◇ FIELD WATCH", False),
-    ("voyager", "✦ VOYAGER 1", False),
-    ("entangled-litmus", "⚡ BELL WITNESS", False),
+    ("voyager", "✦ VOYAGER 1 (REAL)", True),
+    ("entropy-os", "⚡ OS ENTROPY (LIVE)", False),
+    ("entropy-jitter", "◈ CPU JITTER (LIVE)", False),
+    ("open-live", "◉ SOLAR & SPACE VIEW", False),
+    ("demo", "▶ SIM SUITE (DEMO)", False),
+    ("seti-scan", "◈ SETI (OPEN LAB)", False),
+    ("field-watch", "◇ FIELD (OPEN LAB)", False),
     ("null-manifold", "◎ NULL MANIFOLD", False),
-    ("unitary-veto", "◉ VETO CHECK", False),
     ("sandbox-test", "⬡ SANDBOX", False),
     ("quarantine-test", "⛨ QUARANTINE", False),
-    ("neuro-loop", "⌬ NEURO LOOP", False),
 ]
 
 
@@ -307,13 +337,32 @@ def load_rows(folder):
                 r["t"] = dt.datetime.fromisoformat(r["checked"]).timestamp()
                 if r["status"] != "error":
                     r["sample"] = dt.datetime.fromisoformat(r["stamp"]).timestamp()
-                    if r["feed"] != "SDO":
+                    feed = r["feed"]
+                    if feed in ("primary", "secondary"):
                         f = float(r["data"]["flux"])
                         if not math.isfinite(f) or f <= 0:
                             raise ValueError
                         r["data"]["flux"] = f
-                    elif not re.fullmatch("[0-9a-f]{64}", r["data"]["sha256"]):
-                        raise ValueError
+                    elif feed == "SDO":
+                        if not re.fullmatch("[0-9a-f]{64}", r["data"]["sha256"]):
+                            raise ValueError
+                    elif feed == "kp":
+                        kp = float(r["data"]["kp"])
+                        if not math.isfinite(kp) or not 0.0 <= kp <= 9.0:
+                            raise ValueError
+                        r["data"]["kp"] = kp
+                    elif feed == "proton":
+                        pf = float(r["data"]["flux"])
+                        if not math.isfinite(pf) or pf < 0.0:
+                            raise ValueError
+                        r["data"]["flux"] = pf
+                    elif feed == "mag":
+                        bt = float(r["data"]["bt"])
+                        bz = float(r["data"]["bz_gsm"])
+                        if not (math.isfinite(bt) and math.isfinite(bz)):
+                            raise ValueError
+                        r["data"]["bt"] = bt
+                        r["data"]["bz_gsm"] = bz
                 rows.append(r)
             except (ValueError, KeyError, TypeError, OverflowError, OSError):
                 bad += 1
@@ -405,13 +454,13 @@ def output(parent, height=3):
 
 def _tag_for_line(line):
     u = line.upper()
-    if any(k in u for k in ("HOSTILE", "BLOCKED", "FAILED", "ERROR", "OMEGA BOMB", "VETO")):
+    if any(k in u for k in ("HOSTILE", "BLOCKED", "FAILED", "ERROR", "OMEGA BOMB", "VETO", "ANOMALY DETECTED")):
         return "alert"
     if any(k in u for k in ("PROMOTED", "SIGNAL OF INTEREST", "COMPLETED", "VIOLATED=TRUE", "PERSISTENT")):
         return "ok"
-    if any(k in u for k in ("===", "[SETI", "[FIELD", "[ENTROPY", "[SANDBOX", "[CONJECTURE", "[NEURO", "[QUARANTINE")):
+    if any(k in u for k in ("===", "[SETI", "[FIELD", "[ENTROPY", "[SANDBOX", "[CONJECTURE", "[NEURO", "[QUARANTINE", "[LIVE")):
         return "hdr"
-    if any(k in u for k in ("WARNING", "STALE", "PENDING", "FLAGGED", "UNILATERAL", "SIMULATED")):
+    if any(k in u for k in ("WARNING", "STALE", "PENDING", "FLAGGED", "UNILATERAL", "SIMULATED", "SIMULATION")):
         return "warn"
     return None
 
@@ -450,7 +499,6 @@ def _project(lat_deg, lon_deg, center_lat, center_lon, radius, cx, cy):
 
 
 def _great_circle(lat1, lon1, lat2, lon2, steps=22):
-    """Interpolate a great-circle arc between two coordinates."""
     p1 = (
         math.cos(math.radians(lat1)) * math.cos(math.radians(lon1)),
         math.cos(math.radians(lat1)) * math.sin(math.radians(lon1)),
@@ -492,13 +540,14 @@ class App:
         ]
         root.iconphoto(True, *self.icons)
         self.word = ImageTk.PhotoImage(
-            brand("wordmark.png").resize((125, 23), Image.Resampling.LANCZOS)
+            brand("wordmark.png").resize((125, 34), Image.Resampling.LANCZOS)
         )
         root.configure(bg=BG)
         root.geometry(
-            f"{min(1320, root.winfo_screenwidth() - 40)}x{min(860, root.winfo_screenheight() - 75)}"
+            f"{min(1340, root.winfo_screenwidth() - 40)}x{min(880, root.winfo_screenheight() - 75)}"
         )
-        root.minsize(980, 660)
+        root.minsize(1000, 680)
+        apply_dark_titlebar(root)
         HOME.mkdir(exist_ok=True, parents=True)
 
         self.folder = self.sig = self.worker = self.monitor = self.photo_key = None
@@ -506,38 +555,46 @@ class App:
         self.events = queue.Queue()
         self.stream_events = queue.Queue()
         self.busy = None
+        self.active_proc = None
+        self.active_is_live = False
         self.bad = 0
         self.active_op = None
         self.active_op_start = 0.0
-        self.last_console_key = None
-        self.console_text = "SITUATION ROOM ONLINE // SELECT AN OPERATION OR LAUNCH FULL DEMO.\n"
+        self.console_text = (
+            "OBSERVATORY ONLINE // LAUNCH LIVE WATCH, REAL HARDWARE TOOLS, OR SIM SUITE.\n"
+        )
 
-        # Globe & visualizer state
+        # Globe & real visualizer state
         self.lon = -42.0
         self.lat = 18.0
         self.auto_rotate = True
         self.drag_origin = None
         self.phase = 0.0
         self.sweep_angle = 0.0
-        self.active_links = list(TOOL_LINKS["demo"])
-        self.blips = []  # dicts: lat, lon, label, color, born
+        self.active_links = list(TOOL_LINKS["live"])
+        self.blips = []
         self.intel = {
-            "SETI": ("STANDBY", DIM),
-            "FIELD": ("STANDBY", DIM),
-            "BELL": ("STANDBY", DIM),
-            "SANDBOX": ("STANDBY", DIM),
-            "SOLAR": ("IDLE", DIM),
+            "XRAY": ("NO DATA", DIM),
+            "KP": ("NO DATA", DIM),
+            "PROTON": ("NO DATA", DIM),
+            "IMF": ("NO DATA", DIM),
+            "WATCH": ("IDLE", DIM),
         }
-        self.wave_bars = [0.12] * 36
-        self.rng = random.Random(2026)
-        self.anomaly_popup = None  # dict: code, detail, time, born
-        self.anomaly_box = None  # (x0, y0, x1, y1) hit-test for click-to-dismiss
+        self.viz_tool_data = None  # dict parsed from real tool stdout when not in live mode
+        self.live_metrics = {
+            "xray": None,
+            "kp": None,
+            "proton": None,
+            "bt": None,
+            "bz": None,
+        }
+
+        # Anomaly popup & WAV SFX (materialized to real file so SND_FILENAME|SND_ASYNC always works!)
+        self.anomaly_popup = None
+        self.anomaly_box = None
         self.seen_anomalies = set()
         self.last_sfx_time = 0.0
-        try:
-            self.anomaly_wav = asset_bytes("anomaly.wav")
-        except OSError:
-            self.anomaly_wav = None
+        self.anomaly_wav_path = self._prepare_anomaly_wav()
 
         style = ttk.Style(self.root)
         style.theme_use("clam")
@@ -570,11 +627,11 @@ class App:
         # Left tactical command rail
         rail = box(root, PANEL, border=LINE)
         rail.pack(side="left", fill="y")
-        logo = tk.Canvas(rail, width=190, height=64, bg=PANEL, highlightthickness=0)
+        logo = tk.Canvas(rail, width=192, height=68, bg=PANEL, highlightthickness=0)
         logo.pack()
-        logo.create_image(28, 31, image=self.icons[0])
-        logo.create_image(116, 31, image=self.word)
-        logo.create_line(14, 58, 176, 58, fill=LINE_HI, width=1)
+        logo.create_image(28, 34, image=self.icons[0])
+        logo.create_image(118, 34, image=self.word)
+        logo.create_line(14, 62, 178, 62, fill=LINE_HI, width=1)
 
         for key in ["geoscape", "live", *TOOLS]:
             section = {
@@ -596,7 +653,7 @@ class App:
             b.pack(fill="x", padx=4, pady=1)
             self.nav[key] = b
 
-        self.pulse = label(rail, "● STANDBY", 8, MINT, True, mono=True)
+        self.pulse = label(rail, "● STANDBY", 8, CYAN, True, mono=True)
         self.pulse.pack(side="bottom", pady=10, padx=14, anchor="w")
         self.utc_lbl = label(rail, "UTC 00:00:00", 8, DIM, mono=True)
         self.utc_lbl.pack(side="bottom", padx=14, anchor="w")
@@ -617,11 +674,25 @@ class App:
         self.animate()
         root.protocol("WM_DELETE_WINDOW", self.close)
 
+    def _prepare_anomaly_wav(self):
+        try:
+            if "embedded" not in globals():
+                base = Path(sys._MEIPASS) if FROZEN else Path(__file__).resolve().parents[1]
+                direct = base / "assets" / "anomaly.wav"
+                if direct.is_file():
+                    return str(direct)
+            raw = asset_bytes("anomaly.wav")
+            HOME.mkdir(exist_ok=True, parents=True)
+            out = HOME / ".anomaly.wav"
+            out.write_bytes(raw)
+            return str(out)
+        except OSError:
+            return None
+
     # ------------------------------------------------------------------
-    # GEOSCAPE (Initial XCOM: Enemy Within Situation Room)
+    # GEOSCAPE (Initial Observatory Situation Room)
     # ------------------------------------------------------------------
     def build_geoscape(self):
-        # Top tactical header banner
         hdr = box(self.geoscape, PANEL, border=LINE)
         hdr.pack(fill="x", pady=(0, 8))
         left_h = box(hdr, PANEL)
@@ -629,7 +700,7 @@ class App:
         label(left_h, "SITUATION ROOM  //  GEOSCAPE", 14, INK, True).pack(anchor="w")
         self.geo_sub = label(
             left_h,
-            "MULTI-DOMAIN ANOMALY WATCH  •  SYNTHETIC LAB + LIVE SOLAR TELEMETRY",
+            "LIVE NOAA/NASA SPACE WEATHER  •  REAL SDR/CSV/OS-ENTROPY LAB  •  VERIFIED ARCHIVE",
             8,
             DIM,
             mono=True,
@@ -638,29 +709,27 @@ class App:
 
         right_h = box(hdr, PANEL)
         right_h.pack(side="right", padx=12, pady=8)
-        self.defcon_badge = tk.Label(
+        self.status_badge = tk.Label(
             right_h,
-            text="  DEFCON 4  •  STANDBY  ",
+            text="  STANDBY  ",
             bg=BAR,
             fg=CYAN,
             font=(MONO, 10, "bold"),
-            padx=8,
+            padx=10,
             pady=4,
             highlightthickness=1,
             highlightbackground=CYAN,
         )
-        self.defcon_badge.pack(side="right")
+        self.status_badge.pack(side="right")
         self.op_timer = label(right_h, "00:00", 10, DIM, True, mono=True)
         self.op_timer.pack(side="right", padx=(0, 12))
 
-        # Body grid: left = 3D Globe + live waveform, right = Intel cards + Tactical Console
         body = box(self.geoscape, BG)
         body.pack(fill="both", expand=True)
         body.columnconfigure(0, weight=11, uniform="geo")
         body.columnconfigure(1, weight=10, uniform="geo")
         body.rowconfigure(0, weight=1)
 
-        # Left column: Globe viewport + running visualizer strip
         left = box(body, BG)
         left.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
 
@@ -678,8 +747,8 @@ class App:
             gbar,
             "▲ TEST ALERT",
             lambda: self.trigger_anomaly(
-                "SIM-ALERT",
-                "Simulated Yautja laser alert preview (no live anomaly)",
+                "SIMULATED ALERT",
+                "Simulated anomaly alert preview",
                 38.43,
                 -79.84,
                 force=True,
@@ -697,31 +766,31 @@ class App:
         self.globe.bind("<B1-Motion>", self.on_globe_drag)
         self.globe.bind("<ButtonRelease-1>", self.on_globe_release)
 
-        # Running signal visualizer strip (oscilloscope + spectrum bars)
+        # Real data-driven signal & space-weather visualizer
         viz_frame = box(left, PANEL, border=LINE)
         viz_frame.pack(fill="x", pady=(8, 0))
         vbar = box(viz_frame, PANEL_ALT)
         vbar.pack(fill="x")
-        self.viz_title = label(vbar, "SIGNAL VISUALIZER  •  IDLE CARRIER", 8, MINT, True, mono=True)
+        self.viz_title = label(vbar, "TELEMETRY VISUALIZER  •  NO LIVE DATA", 8, CYAN, True, mono=True)
         self.viz_title.pack(side="left", padx=10, pady=3)
-        self.viz_state = label(vbar, "1420.405 MHz", 8, DIM, mono=True)
+        self.viz_state = label(vbar, "REAL DATA ONLY", 8, DIM, mono=True)
         self.viz_state.pack(side="right", padx=10)
-        self.viz = tk.Canvas(viz_frame, bg="#050a0f", highlightthickness=0, height=74)
+        self.viz = tk.Canvas(viz_frame, bg="#050a0f", highlightthickness=0, height=92)
         self.viz.pack(fill="x", padx=2, pady=(0, 2))
 
-        # Right column: Subsystem Intel cards + Live Tactical Console
+        # Right column: Live telemetry cards + Console
         right = box(body, BG)
         right.grid(row=0, column=1, sticky="nsew")
 
         cards = box(right, BG)
         cards.pack(fill="x", pady=(0, 8))
         self.intel_labels = {}
-        for i, key in enumerate(("SETI", "FIELD", "BELL", "SANDBOX", "SOLAR")):
+        for i, key in enumerate(("XRAY", "KP", "PROTON", "IMF", "WATCH")):
             c = box(cards, PANEL, border=LINE)
             c.pack(side="left", fill="x", expand=True, padx=(0 if i == 0 else 4, 0))
-            label(c, key, 8, DIM, True, mono=True).pack(anchor="w", padx=8, pady=(5, 0))
-            val = label(c, "STANDBY", 9, DIM, True, mono=True)
-            val.pack(anchor="w", padx=8, pady=(1, 5))
+            label(c, key, 8, DIM, True, mono=True).pack(anchor="w", padx=7, pady=(5, 0))
+            val = label(c, "NO DATA" if key != "WATCH" else "IDLE", 9, DIM, True, mono=True)
+            val.pack(anchor="w", padx=7, pady=(1, 5))
             self.intel_labels[key] = val
 
         console_hdr = box(right, PANEL_ALT, border=LINE)
@@ -739,38 +808,40 @@ class App:
         self.geo_area = output(right, height=12)
         write(self.geo_area, self.console_text)
 
-        # Progress bar for running operation
         self.geo_progress = ttk.Progressbar(right, mode="indeterminate")
         self.geo_progress.pack(fill="x", pady=(6, 0))
 
-        # Bottom Command Launch Deck (run everything right from the initial screen!)
+        # Bottom Command Launch Deck
         deck = box(self.geoscape, PANEL, border=LINE)
         deck.pack(fill="x", pady=(8, 0))
         dtop = box(deck, PANEL_ALT)
         dtop.pack(fill="x")
-        label(dtop, "MISSION LAUNCH DECK  —  RUN DIRECTLY FROM GEOSCAPE", 8, GOLD, True, mono=True).pack(
+        label(dtop, "OPERATIONS DECK  —  LIVE DATA & HARDWARE TOOLS", 8, GOLD, True, mono=True).pack(
             side="left", padx=10, pady=4
         )
-        self.solar_quick_btn = button(dtop, "◉ START SOLAR (60m)", self.quick_solar)
+        self.geo_stop_btn = button(dtop, "■ STOP", self.stop_active, danger=True)
+        self.geo_stop_btn.config(padx=12, pady=2, font=(MONO, 8, "bold"), state="disabled")
+        self.geo_stop_btn.pack(side="right", padx=6, pady=2)
+        self.solar_quick_btn = button(dtop, "◉ START LIVE WATCH (60m)", self.quick_solar)
         self.solar_quick_btn.config(padx=10, pady=2, font=(MONO, 8, "bold"))
-        self.solar_quick_btn.pack(side="right", padx=6, pady=2)
+        self.solar_quick_btn.pack(side="right", padx=4, pady=2)
 
         row1 = box(deck, PANEL)
         row1.pack(fill="x", padx=8, pady=(6, 3))
         row2 = box(deck, PANEL)
         row2.pack(fill="x", padx=8, pady=(0, 6))
         self.quick_buttons = {}
-        for idx, (tool_key, caption, is_accent) in enumerate(QUICK_ACTIONS):
+        for idx, (action_key, caption, is_accent) in enumerate(QUICK_ACTIONS):
             parent_row = row1 if idx < 5 else row2
             btn = button(
                 parent_row,
                 caption,
-                lambda k=tool_key: self.run_quick(k),
+                lambda k=action_key: self.handle_quick(k),
                 accent=is_accent,
             )
-            btn.config(font=(MONO, 9, "bold"), pady=6)
+            btn.config(font=(MONO, 8, "bold"), pady=6)
             btn.pack(side="left", fill="x", expand=True, padx=3)
-            self.quick_buttons[tool_key] = btn
+            self.quick_buttons[action_key] = btn
 
     def toggle_rotate(self):
         self.auto_rotate = not self.auto_rotate
@@ -788,50 +859,6 @@ class App:
         self.drag_origin = (event.x, event.y, self.lon, self.lat)
         self.auto_rotate = False
         self.rot_btn.config(text="AUTO-ROTATE: OFF", fg=DIM)
-
-    def play_anomaly_sfx(self):
-        if winsound is None or not self.anomaly_wav:
-            return
-        try:
-            if not self.root.winfo_viewable():
-                return
-        except tk.TclError:
-            return
-        now = time.time()
-        if now - self.last_sfx_time < 0.8:
-            return
-        self.last_sfx_time = now
-        try:
-            winsound.PlaySound(self.anomaly_wav, winsound.SND_MEMORY | winsound.SND_ASYNC)
-        except Exception:
-            pass
-
-    def trigger_anomaly(self, code, detail, lat=None, lon=None, force=False):
-        if not force and code in self.seen_anomalies:
-            return
-        if not force:
-            self.seen_anomalies.add(code)
-        now = time.time()
-        self.anomaly_popup = {
-            "code": str(code)[:28],
-            "detail": str(detail)[:96],
-            "stamp": clock(now) + " UTC",
-            "born": now,
-        }
-        if lat is not None and lon is not None:
-            self.add_blip(lat, lon, str(code)[:16], RED)
-        self.defcon_badge.config(
-            text=f"  DEFCON 1  •  {str(code)[:14]}  ",
-            fg="#ff1014",
-            highlightbackground="#ff1014",
-        )
-        self.play_anomaly_sfx()
-
-    def dismiss_anomaly(self):
-        self.anomaly_popup = None
-        self.anomaly_box = None
-        if not self.busy:
-            self._set_quick_busy(False)
 
     def on_globe_drag(self, event):
         if not self.drag_origin:
@@ -851,17 +878,137 @@ class App:
         self.root.clipboard_clear()
         self.root.clipboard_append(self.geo_area.get("1.0", "end-1c"))
 
+    def play_anomaly_sfx(self):
+        if winsound is None or not self.anomaly_wav_path:
+            return
+        try:
+            if not self.root.winfo_viewable():
+                return
+        except tk.TclError:
+            return
+        now = time.time()
+        if now - self.last_sfx_time < 0.5:
+            return
+        self.last_sfx_time = now
+        try:
+            winsound.PlaySound(
+                str(self.anomaly_wav_path),
+                winsound.SND_FILENAME | winsound.SND_ASYNC,
+            )
+        except Exception:
+            pass
+
+    def trigger_anomaly(self, code, detail, lat=None, lon=None, force=False):
+        if not force and code in self.seen_anomalies:
+            return
+        if not force:
+            self.seen_anomalies.add(code)
+        now = time.time()
+        self.anomaly_popup = {
+            "code": str(code)[:32],
+            "detail": str(detail)[:110],
+            "stamp": clock(now) + " UTC",
+            "born": now,
+        }
+        if lat is not None and lon is not None:
+            self.add_blip(lat, lon, str(code)[:18], RED)
+        self.status_badge.config(
+            text="  ANOMALY DETECTED  ",
+            fg="#ff1014",
+            highlightbackground="#ff1014",
+        )
+        append_line(self.geo_area, f"[ANOMALY DETECTED] {code}: {detail}\n")
+        self.play_anomaly_sfx()
+
+    def dismiss_anomaly(self):
+        self.anomaly_popup = None
+        self.anomaly_box = None
+        self._update_status_badge()
+
+    def _update_status_badge(self):
+        if self.anomaly_popup:
+            self.status_badge.config(
+                text="  ANOMALY DETECTED  ",
+                fg="#ff1014",
+                highlightbackground="#ff1014",
+            )
+        elif self.busy:
+            op = TOOLS.get(self.busy, (self.busy,))[0].upper()
+            self.status_badge.config(
+                text=f"  RUNNING • {op}  ",
+                fg=GOLD,
+                highlightbackground=GOLD,
+            )
+        elif self.workers:
+            self.status_badge.config(
+                text="  LIVE WATCH  ",
+                fg=MINT,
+                highlightbackground=MINT,
+            )
+        else:
+            self.status_badge.config(
+                text="  STANDBY  ",
+                fg=CYAN,
+                highlightbackground=CYAN,
+            )
+
     def quick_solar(self):
         if self.workers or self.monitor:
             self.show("live")
             return
         self.minutes.set("60")
         self.start()
-        self.add_blip(40.01, -105.27, "NOAA-GOES", GOLD)
+        self.add_blip(40.01, -105.27, "NOAA-SWPC", GOLD)
         self.add_blip(38.99, -76.85, "SDO-AIA", GOLD)
-        self.active_links = [("SWPC", "SDO"), ("SDO", "GBT"), ("SWPC", "JODRL")]
-        self._set_intel("SOLAR", "STARTING", GOLD)
-        append_line(self.geo_area, "\n[SOLAR MONITOR] Launching 60-minute GOES/SDO watch…\n")
+        self.active_links = list(TOOL_LINKS["live"])
+        self._set_intel("WATCH", "STARTING", GOLD)
+        append_line(
+            self.geo_area,
+            "\n[LIVE WATCH] Starting 60-min monitor (GOES X-ray, SDO, Kp, Protons, RTSW IMF)…\n",
+        )
+        self._update_stop_button()
+
+    def stop_active(self):
+        """Stop either the active tool subprocess or the running live solar monitor."""
+        if self.active_proc and self.active_proc.poll() is None:
+            try:
+                self.active_proc.terminate()
+            except OSError:
+                pass
+            self.active_proc = None
+            self.busy = None
+            self._set_quick_busy(False)
+            append_line(self.geo_area, f"=== [{clock(time.time())} UTC] STOPPED BY OPERATOR ===\n")
+            return
+        if self.worker or self.monitor:
+            self.stop()
+
+    def _update_stop_button(self):
+        if not hasattr(self, "geo_stop_btn"):
+            return
+        can_stop = bool(self.busy or self.worker or self.monitor or self.workers)
+        self.geo_stop_btn.config(state="normal" if can_stop else "disabled")
+        self.solar_quick_btn.config(
+            text="◉ VIEW LIVE WATCH" if (self.workers or self.monitor) else "◉ START LIVE WATCH (60m)"
+        )
+
+    def handle_quick(self, action_key):
+        if action_key == "open-live":
+            self.show("live")
+        elif action_key == "seti-scan":
+            self.show("seti-scan")
+        elif action_key == "field-watch":
+            self.show("field-watch")
+        elif action_key == "entropy-os":
+            self.run_quick("entropy-epoch", ["--trials", "40", "--mode", "os"], is_live=True, label_override="OS ENTROPY (LIVE)")
+        elif action_key == "entropy-jitter":
+            self.run_quick("entropy-epoch", ["--trials", "40", "--mode", "jitter"], is_live=True, label_override="CPU JITTER (LIVE)")
+        elif action_key == "voyager":
+            self.run_quick("voyager", [], is_live=True, label_override="VOYAGER 1 (ARCHIVE)")
+        elif action_key == "demo":
+            self.run_quick("demo", [], is_live=False, label_override="SIM SUITE")
+        else:
+            self.run_quick(action_key, [], is_live=False)
 
     def add_blip(self, lat, lon, text, color=CYAN):
         self.blips.append({"lat": lat, "lon": lon, "label": text, "color": color, "born": time.time()})
@@ -873,85 +1020,92 @@ class App:
         if key in self.intel_labels:
             self.intel_labels[key].config(text=text, fg=color)
 
-    def _parse_telemetry_line(self, line):
+    def _parse_tool_viz(self, key, text):
+        """Extract real numerical measurements from tool output for the visualizer."""
+        if key == "seti-scan":
+            snrs = [(m.group(1), float(m.group(2))) for m in re.finditer(r"(\S+)\s+[\d.]+\s+MHz\s+\|\s+SNR=([\d.]+)", text)]
+            if snrs:
+                self.viz_tool_data = {"kind": "bars", "title": "SETI PEAK SNR (LIVE)", "items": snrs[:12], "thresh": 8.0, "max": max(15.0, max(v for _, v in snrs) * 1.15)}
+                return
+        if key == "entropy-epoch":
+            m_act = re.search(r"Active Z:\s*([+-]?[\d.]+)", text)
+            m_cor = re.search(r"Corr Z:\s*([+-]?[\d.]+)", text)
+            m_ctl = re.search(r"Control Z:\s*([+-]?[\d.]+)", text)
+            if m_act and m_cor and m_ctl:
+                vals = [("ACT Z", abs(float(m_act.group(1)))), ("CORR Z", abs(float(m_cor.group(1)))), ("CTRL Z", abs(float(m_ctl.group(1))))]
+                self.viz_tool_data = {"kind": "bars", "title": "ENTROPY |Z| VS 5σ THRESHOLD", "items": vals, "thresh": 5.0, "max": max(6.0, max(v for _, v in vals) * 1.15)}
+                return
+        if key == "null-manifold":
+            m_th = re.search(r"Calibrated null threshold:\s*([\d.]+)", text)
+            m_nat = re.search(r"Natural loss:\s*([\d.]+)", text)
+            m_hop = re.search(r"loss:\s*([\d.]+)\s*\(anomaly=", text)
+            cands = [(f"C{m.group(1)}", float(m.group(2))) for m in re.finditer(r"Candidate #(\d+):\s*loss=([\d.]+)", text)]
+            if m_th and cands:
+                th = float(m_th.group(1))
+                self.viz_tool_data = {"kind": "bars", "title": "NULL MANIFOLD LOSS VS THRESH", "items": cands[:12], "thresh": th, "max": max(th * 2.0, max(v for _, v in cands) * 1.15)}
+                return
+            if m_th and m_nat and m_hop:
+                th = float(m_th.group(1))
+                vals = [("NAT", float(m_nat.group(1))), ("HOP", float(m_hop.group(1)))]
+                self.viz_tool_data = {"kind": "bars", "title": "NULL MANIFOLD [SIM] LOSS", "items": vals, "thresh": th, "max": max(th * 2.0, max(v for _, v in vals) * 1.15)}
+                return
+        if key == "voyager":
+            m_dr = re.search(r"drift[^0-9+-]*([+-]?[\d.]+)\s*Hz/s", text, re.I)
+            if m_dr:
+                self.viz_tool_data = {"kind": "note", "title": f"VOYAGER 1 ARCHIVE DRIFT: {m_dr.group(1)} Hz/s"}
+
+    def _parse_telemetry_line(self, line, is_live=False):
         u = line.upper()
         if "SOI-1420" in u and "PROMOTED" in u:
-            self.add_blip(38.43, -79.84, "SOI-1420", MINT)
-            self._set_intel("SETI", "CANDIDATE", MINT)
-            self.trigger_anomaly("SOI-1420", "Synthetic narrowband candidate promoted (1420.406 MHz)", 38.43, -79.84)
-        elif "NO ELIGIBLE CANDIDATE" in u:
-            self._set_intel("SETI", "CLEAR", CYAN)
-        elif "RFI-1964" in u:
-            self.add_blip(-33.00, 148.26, "RFI-1964", GOLD)
+            self.add_blip(38.43, -79.84, "SOI-1420 (SIM)" if not is_live else "SOI-1420", MINT)
+            if is_live:
+                self.trigger_anomaly("SETI:SOI-1420", "Live candidate promoted above SNR & blc1 filter", 38.43, -79.84)
+        elif "PROMOTEDSIGNALOFINTEREST" in u and is_live:
+            self.trigger_anomaly("SETI:CANDIDATE", line.strip()[:96], 38.43, -79.84)
+        elif "SCIENTIFICANOMALY5SIGMA" in u and is_live:
+            self.trigger_anomaly("FIELD:5SIGMA", line.strip()[:96], -23.02, -67.75)
+        elif ">=5Σ: TRUE" in u or ">=5σ: TRUE" in u:
+            if is_live:
+                self.trigger_anomaly("ENTROPY:5SIGMA", line.strip()[:96], 53.24, -2.31)
+        elif "OFF_MANIFOLD_ANOMALY=TRUE" in u and is_live:
+            self.trigger_anomaly("NULL-MANIFOLD", line.strip()[:96], 38.43, -79.84)
+        elif "BELL_VIOLATED=TRUE" in u and is_live:
+            self.trigger_anomaly("BELL-CHSH", line.strip()[:96], 53.24, -2.31)
         elif "CAPELLA-LOCAL-001" in u:
-            self.add_blip(-23.02, -67.75, "CAPELLA", GOLD)
-            if "INDETERMINANT" in u:
-                self._set_intel("FIELD", "TRACKING", GOLD)
-                self.trigger_anomaly("CAPELLA-001", "Multi-sensor coincidence flagged Indeterminant", -23.02, -67.75)
-            else:
-                self._set_intel("FIELD", "VETOED", CYAN)
-        elif "OFF_MANIFOLD_ANOMALY=TRUE" in u or ("ANOMALY=TRUE" in u and "LOSS:" in u):
-            self.trigger_anomaly("NULL-MANIFOLD", "Off-manifold anomaly score exceeded threshold", 38.43, -79.84)
-        elif "BELL_VIOLATED=TRUE" in u or "VIOLATED=TRUE" in u:
-            self.add_blip(53.24, -2.31, "BELL-CHSH", CYAN)
-            self._set_intel("BELL", "S > 2.0", MINT)
-            self.trigger_anomaly("BELL-CHSH", "Simulated Bell-CHSH witness exceeded S > 2.0", 53.24, -2.31)
+            self.add_blip(-23.02, -67.75, "CAPELLA (SIM)" if not is_live else "CAPELLA", GOLD)
         elif "OMEGA BOMB" in u:
             self.add_blip(18.34, -66.75, "OMEGA HALT", RED)
-            self._set_intel("SANDBOX", "BLOCKED", MINT)
         elif "VOYAGER" in u and "DRIFT" in u:
             self.add_blip(35.43, -116.89, "VOYAGER-1", CYAN)
 
-    def _set_quick_busy(self, running, label_text="SCANNING"):
+    def _set_quick_busy(self, running, _label_text=""):
         for b in self.quick_buttons.values():
             b.config(state="disabled" if running else "normal")
         if running:
             self.geo_progress.start(14)
-            self.defcon_badge.config(
-                text=f"  DEFCON 2  •  {label_text}  ",
-                fg=GOLD,
-                highlightbackground=GOLD,
-            )
-            self.viz_title.config(text=f"SIGNAL VISUALIZER  •  {label_text}", fg=GOLD)
         else:
             self.geo_progress.stop()
-            if self.workers:
-                self.defcon_badge.config(
-                    text="  DEFCON 3  •  SOLAR WATCH  ",
-                    fg=MINT,
-                    highlightbackground=MINT,
-                )
-                self.viz_title.config(text="SIGNAL VISUALIZER  •  SOLAR TELEMETRY", fg=MINT)
-            else:
-                self.defcon_badge.config(
-                    text="  DEFCON 4  •  STANDBY  ",
-                    fg=CYAN,
-                    highlightbackground=CYAN,
-                )
-                self.viz_title.config(text="SIGNAL VISUALIZER  •  IDLE CARRIER", fg=CYAN)
+        self._update_status_badge()
+        self._update_stop_button()
 
-    def run_quick(self, key):
+    def run_quick(self, key, extra_args=(), is_live=False, label_override=None):
         if self.busy:
             return
         self.busy = key
+        self.active_is_live = is_live
         self.active_op = key
         self.active_op_start = time.time()
-        self.last_console_key = key
-        self.seen_anomalies = {k for k in self.seen_anomalies if str(k).startswith("SOLAR:")}
+        self.viz_tool_data = None
+        if is_live:
+            self.seen_anomalies = {k for k in self.seen_anomalies if str(k).startswith("SOLAR:")}
         self.active_links = list(TOOL_LINKS.get(key, TOOL_LINKS["demo"]))
-        op_name = TOOLS[key][0].upper()
+        op_name = (label_override or TOOLS[key][0]).upper()
         self._set_quick_busy(True, op_name)
 
-        # Drop immediate contact ping for visual excitement
-        st = self.rng.choice(STATIONS)
-        self.add_blip(st[2], st[3], op_name, GOLD)
-        append_line(self.geo_area, f"\n=== [{clock(time.time())} UTC] LAUNCHING {op_name} ===\n")
+        tag = "LIVE/REAL" if is_live else "SIMULATION"
+        append_line(self.geo_area, f"\n=== [{clock(time.time())} UTC] LAUNCHING {op_name} [{tag}] ===\n")
 
-        args = [self.exe, key]
-        if key == "seti-scan":
-            args += ["--target", "PROXCEN", "--snr", "8", "--inject-test"]
-        elif key == "entropy-epoch":
-            args += ["--trials", "40", "--mode", "sim"]
+        args = [self.exe, key, *extra_args]
 
         def stream_exec():
             lines = []
@@ -959,9 +1113,9 @@ class App:
                 if FROZEN and key == "voyager":
                     from voyager import replay
 
-                    out = replay([])
-                    self.stream_events.put(("line", out + "\n"))
-                    self.stream_events.put(("done", (key, "Completed\n\n" + out, 0)))
+                    out = replay(list(extra_args))
+                    self.stream_events.put(("line", (out + "\n", is_live)))
+                    self.stream_events.put(("done", (key, "Completed\n\n" + out, 0, is_live)))
                     return
                 proc = sp.Popen(
                     args,
@@ -973,27 +1127,30 @@ class App:
                     bufsize=1,
                     creationflags=getattr(sp, "CREATE_NO_WINDOW", 0),
                 )
+                self.active_proc = proc
                 for line in proc.stdout:
                     lines.append(line)
-                    self.stream_events.put(("line", line))
+                    self.stream_events.put(("line", (line, is_live)))
                 rc = proc.wait()
                 prefix = "Completed" if rc == 0 else f"Failed ({rc})"
-                self.stream_events.put(("done", (key, prefix + "\n\n" + "".join(lines), rc)))
+                self.stream_events.put(("done", (key, prefix + "\n\n" + "".join(lines), rc, is_live)))
             except Exception as exc:
-                self.stream_events.put(("line", f"ERROR: {exc}\n"))
-                self.stream_events.put(("done", (key, f"Failed: {exc}", 1)))
+                self.stream_events.put(("line", (f"ERROR: {exc}\n", is_live)))
+                self.stream_events.put(("done", (key, f"Failed: {exc}", 1, is_live)))
+            finally:
+                self.active_proc = None
 
         threading.Thread(target=stream_exec, daemon=True).start()
 
     # ------------------------------------------------------------------
-    # ANIMATION LOOP (Globe + Radar Sweep + Waveform Visualizer)
+    # ANIMATION LOOP (Globe rotation + radar sweep + REAL telemetry redraw)
     # ------------------------------------------------------------------
     def animate(self):
         try:
             self.phase += 0.08 if self.busy else (0.04 if self.workers else 0.022)
-            self.sweep_angle = (self.sweep_angle + (6.5 if self.busy else 1.8)) % 360.0
+            self.sweep_angle = (self.sweep_angle + (6.0 if self.busy else 1.8)) % 360.0
             if self.auto_rotate and not self.drag_origin:
-                self.lon = ((self.lon + (0.9 if self.busy else 0.30)) + 180) % 360 - 180
+                self.lon = ((self.lon + (0.8 if self.busy else 0.25)) + 180) % 360 - 180
             now = time.time()
             self.utc_lbl.config(text=f"UTC {clock(now)}")
             if self.busy and self.active_op_start:
@@ -1016,25 +1173,21 @@ class App:
         cx, cy = w / 2.0, h / 2.0
         r = max(30.0, min(w, h) * 0.43)
 
-        # Subtle tactical background crosshair grid
         for gx in range(0, w, 44):
             c.create_line(gx, 0, gx, h, fill="#0a1620")
         for gy in range(0, h, 44):
             c.create_line(0, gy, w, gy, fill="#0a1620")
 
-        # Corner targeting brackets
         br = 18
         for bx, by, sx, sy in ((10, 10, 1, 1), (w - 10, 10, -1, 1), (10, h - 10, 1, -1), (w - 10, h - 10, -1, -1)):
             c.create_line(bx, by, bx + sx * br, by, fill=CYAN, width=2)
             c.create_line(bx, by, bx, by + sy * br, fill=CYAN, width=2)
 
-        # Outer orbital rings & halo
-        glow_col = GOLD if self.busy else (MINT if self.workers else CYAN)
+        glow_col = "#ff1014" if self.anomaly_popup else (GOLD if self.busy else (MINT if self.workers else CYAN))
         c.create_oval(cx - r - 12, cy - r - 12, cx + r + 12, cy + r + 12, outline="#143245", width=1, dash=(4, 5))
         c.create_oval(cx - r - 5, cy - r - 5, cx + r + 5, cy + r + 5, outline=glow_col, width=1)
         c.create_oval(cx - r, cy - r, cx + r, cy + r, fill="#07131d", outline="#285873", width=2)
 
-        # Latitude / longitude graticule (front hemisphere bright, slight dim)
         for lat_g in (-60, -30, 0, 30, 60):
             seg = []
             for lon_g in range(-180, 185, 10):
@@ -1061,7 +1214,6 @@ class App:
             if len(seg) >= 4:
                 c.create_line(*seg, fill="#112b3d", width=1)
 
-        # Continents (filled silhouette + holographic cyan border)
         for poly in CONTINENTS:
             seg = []
             for lat_p, lon_p in poly:
@@ -1075,17 +1227,11 @@ class App:
             if len(seg) >= 4:
                 c.create_line(*seg, fill="#30a8c7", width=1.6)
 
-        # Radar sweep line rotating inside sphere
         ang = math.radians(self.sweep_angle)
-        sx = cx + math.cos(ang) * r
-        sy = cy + math.sin(ang) * r
-        c.create_line(cx, cy, sx, sy, fill=glow_col, width=1, dash=(3, 3))
+        c.create_line(cx, cy, cx + math.cos(ang) * r, cy + math.sin(ang) * r, fill=glow_col, width=1, dash=(3, 3))
 
-        # Station lookup
         station_map = {s[0]: s for s in STATIONS}
-
-        # Great-circle signal arcs with travelling pulse packet
-        arc_color = GOLD if self.busy else CYAN
+        arc_color = GOLD if self.busy else (MINT if self.workers else CYAN)
         for idx, (a_code, b_code) in enumerate(self.active_links):
             sa, sb = station_map.get(a_code), station_map.get(b_code)
             if not sa or not sb:
@@ -1094,7 +1240,6 @@ class App:
             seg = []
             vis_pts = []
             for lat_p, lon_p in pts:
-                # Elevate slightly above globe surface for holographic arc
                 alt = 1.0 + 0.06 * math.sin(math.pi * (len(vis_pts) / max(1, len(pts) - 1)))
                 x, y, z = _project(lat_p, lon_p, self.lat, self.lon, r * alt, cx, cy)
                 vis_pts.append((x, y, z))
@@ -1106,14 +1251,12 @@ class App:
                     seg = []
             if len(seg) >= 4:
                 c.create_line(*seg, fill=arc_color, width=1.2, dash=(4, 3))
-            # Travelling pulse dot along arc
             if vis_pts:
                 t_idx = int((self.phase * (5.0 if self.busy else 2.2) + idx * 4) % len(vis_pts))
                 px, py, pz = vis_pts[t_idx]
                 if pz >= 0:
-                    c.create_oval(px - 3, py - 3, px + 3, py + 3, fill=MINT if not self.busy else GOLD, outline="")
+                    c.create_oval(px - 3, py - 3, px + 3, py + 3, fill=arc_color, outline="")
 
-        # Ground stations
         for code, _name, slat, slon, scol in STATIONS:
             x, y, z = _project(slat, slon, self.lat, self.lon, r, cx, cy)
             if z < 0.05:
@@ -1124,7 +1267,6 @@ class App:
             c.create_oval(x - 2, y - 2, x + 2, y + 2, fill=scol, outline="")
             c.create_text(x + 7, y - 6, text=code, fill=INK, font=(MONO, 7, "bold"), anchor="w")
 
-        # Dynamic contact / anomaly blips
         now = time.time()
         self.blips = [b for b in self.blips if now - b["born"] < 14.0]
         for b in self.blips:
@@ -1138,12 +1280,10 @@ class App:
             c.create_line(x, y - 7, x, y + 7, fill=b["color"], width=1)
             c.create_text(x + 10, y + 8, text=b["label"], fill=b["color"], font=(MONO, 7, "bold"), anchor="w")
 
-        # Update lat/lon HUD readout
         ns = "N" if self.lat >= 0 else "S"
         ew = "E" if self.lon >= 0 else "W"
         self.coords_lbl.config(text=f"{abs(self.lat):.1f}°{ns}  {abs(self.lon):.1f}°{ew}")
 
-        # Yautja red-laser anomaly warning popup overlay
         self.draw_anomaly_popup(c, w, h)
 
     def draw_anomaly_popup(self, c, w, h):
@@ -1155,7 +1295,7 @@ class App:
         border_col = "#ff1014" if pulse > 0.35 else "#990a10"
         hot_col = "#ff6652" if pulse > 0.45 else "#ff2820"
 
-        pw = min(max(300, int(w * 0.78)), 420)
+        pw = min(max(300, int(w * 0.80)), 430)
         ph = 116
         x0 = (w - pw) / 2.0
         y0 = max(14.0, (h - ph) / 2.0 - 8.0)
@@ -1163,33 +1303,27 @@ class App:
         y1 = y0 + ph
         self.anomaly_box = (x0, y0, x1, y1)
 
-        # Obsidian backdrop with glowing crimson double border
         c.create_rectangle(x0 - 3, y0 - 3, x1 + 3, y1 + 3, fill="", outline="#5c0408", width=4)
         c.create_rectangle(x0, y0, x1, y1, fill="#05070a", outline=border_col, width=2)
 
-        # Yautja detached corner reticle brackets
         br = 16
         for bx, by, sx, sy in ((x0 - 6, y0 - 6, 1, 1), (x1 + 6, y0 - 6, -1, 1), (x0 - 6, y1 + 6, 1, -1), (x1 + 6, y1 + 6, -1, -1)):
             c.create_line(bx, by, bx + sx * br, by, fill=hot_col, width=2)
             c.create_line(bx, by, bx, by + sy * br, fill=hot_col, width=2)
 
-        # Segmented red laser Yautja warning triangle + beveled '!' blade
         tx, ty = x0 + 54, y0 + ph / 2.0
         top = (tx, ty - 34)
         bl = (tx - 34, ty + 28)
         brp = (tx + 34, ty + 28)
-        # Soft outer glow behind triangle
         for (ax, ay), (bx, by) in ((top, bl), (top, brp), (bl, brp)):
             _draw_blade(c, ax, ay, bx, by, 10.5, "#6e060b", tip_ratio=1.35)
             _draw_blade(c, ax, ay, bx, by, 6.2, border_col, tip_ratio=1.35)
             _draw_blade(c, ax, ay, bx, by, 2.0, hot_col, tip_ratio=1.35)
-        # Inner exclamation mark: tapered laser blade + diamond dot
         _draw_blade(c, tx, ty - 16, tx, ty + 10, 6.2, border_col, tip_ratio=1.3)
         _draw_blade(c, tx, ty - 15, tx, ty + 9, 2.2, hot_col, tip_ratio=1.3)
         _draw_blade(c, tx, ty + 16, tx, ty + 22, 6.2, border_col, tip_ratio=1.1)
         _draw_blade(c, tx, ty + 17, tx, ty + 21, 2.2, hot_col, tip_ratio=1.1)
 
-        # Crisp alert telemetry text
         text_x = x0 + 104
         c.create_text(text_x, y0 + 24, text="▲  ANOMALY DETECTED", fill=hot_col, font=(MONO, 11, "bold"), anchor="w")
         c.create_text(text_x, y0 + 48, text=pop["code"], fill=INK, font=(MONO, 11, "bold"), anchor="w")
@@ -1198,47 +1332,144 @@ class App:
         c.create_text(x1 - 12, y0 + 96, text="[ ACKNOWLEDGE ]", fill=GOLD, font=(MONO, 8, "bold"), anchor="e")
 
     def draw_visualizer(self):
+        """100% REAL data-driven visualizer — zero fake bouncing bars or random sine waves."""
         c = self.viz
         w, h = c.winfo_width(), c.winfo_height()
-        if w < 40 or h < 20:
+        if w < 60 or h < 24:
             return
         c.delete("all")
-        active_boost = 1.0 if self.busy else (0.55 if self.workers else 0.18)
-        bar_col = GOLD if self.busy else (MINT if self.workers else CYAN)
 
-        # Spectrum bars
-        n = len(self.wave_bars)
-        bw = max(2.0, (w - 16) / n)
-        for i in range(n):
-            target = active_boost * (
-                0.28
-                + 0.45 * abs(math.sin(self.phase * 2.1 + i * 0.42))
-                + 0.27 * self.rng.random()
+        # Mode 1: Real tool measurement bars (after SETI, Entropy, Null Manifold, Voyager run)
+        if self.viz_tool_data and self.viz_tool_data["kind"] == "bars":
+            td = self.viz_tool_data
+            self.viz_title.config(text=td["title"], fg=CYAN)
+            self.viz_state.config(text="MEASURED OUTPUT", fg=MINT)
+            items = td["items"]
+            vmax = max(1e-6, td["max"])
+            thresh = td["thresh"]
+            pad_l, pad_r, top_y, bot_y = 12, 12, 12, h - 18
+            # Threshold line
+            ty = bot_y - (bot_y - top_y) * min(1.0, thresh / vmax)
+            c.create_line(pad_l, ty, w - pad_r, ty, fill=RED, dash=(4, 3))
+            c.create_text(w - pad_r, max(10, ty - 7), text=f"THRESH {thresh:.3g}", fill=RED, font=(MONO, 7), anchor="e")
+            bw = (w - pad_l - pad_r) / max(1, len(items))
+            for i, (name, val) in enumerate(items):
+                frac = max(0.02, min(1.0, val / vmax))
+                x0 = pad_l + i * bw + 4
+                x1 = x0 + max(6, bw - 8)
+                y0 = bot_y - (bot_y - top_y) * frac
+                col = RED if val >= thresh else MINT
+                c.create_rectangle(x0, y0, x1, bot_y, fill=col, outline="")
+                c.create_text((x0 + x1) / 2, bot_y + 9, text=str(name)[:7], fill=DIM, font=(MONO, 7))
+                c.create_text((x0 + x1) / 2, max(8, y0 - 6), text=f"{val:.2f}", fill=INK, font=(MONO, 7))
+            return
+
+        # Mode 2: Real Live Space-Weather Telemetry (GOES X-ray sparkline + 4 real meters)
+        has_live_rows = any(r.get("feed") in ("primary", "secondary", "kp", "proton", "mag") and r.get("status") != "error" for r in self.rows)
+        if not has_live_rows:
+            self.viz_title.config(text="TELEMETRY VISUALIZER  •  NO LIVE DATA", fg=DIM)
+            self.viz_state.config(text="REAL DATA ONLY", fg=DIM)
+            mid = h / 2.0
+            c.create_line(14, mid, w - 14, mid, fill=LINE_HI, dash=(4, 4))
+            c.create_text(
+                w / 2.0,
+                mid - 12,
+                text="NO LIVE SIGNAL  —  START LIVE WATCH OR RUN AN OBSERVATION",
+                fill=DIM,
+                font=(MONO, 8),
             )
-            self.wave_bars[i] = self.wave_bars[i] * 0.65 + target * 0.35
-            bh = max(3.0, min(h - 10, self.wave_bars[i] * (h - 10)))
-            x0 = 8 + i * bw
-            x1 = x0 + max(1.5, bw - 3)
-            col = RED if (self.busy and self.wave_bars[i] > 0.80) else bar_col
-            c.create_rectangle(x0, h - 4 - bh, x1, h - 4, fill=col, outline="")
+            return
 
-        # Overlay oscilloscope sine carrier
-        pts = []
-        mid = h / 2.0
-        amp = (h * 0.36) * active_boost
-        for x in range(8, w - 8, 6):
-            y = mid + amp * math.sin(x * 0.045 - self.phase * 3.8) * math.cos(x * 0.013 + self.phase)
-            pts.extend((x, y))
-        if len(pts) >= 4:
-            c.create_line(*pts, fill=INK if self.busy else CYAN, width=1.4)
+        self.viz_title.config(text="LIVE TELEMETRY  •  GOES X-RAY + SPACE WEATHER METERS", fg=MINT)
+        split_x = int(w * 0.60)
+        pad_l, top_y, bot_y = 46, 12, h - 18
+
+        # Left panel: Real GOES log10 X-ray flux sparkline (1e-8 .. 1e-4 W/m²)
+        lo_log, hi_log = -8.0, -4.0
+        for val_log, lbl in ((-8.0, "A1"), (-7.0, "B1"), (-6.0, "C1"), (-5.0, "M1"), (-4.0, "X1")):
+            y = bot_y - (bot_y - top_y) * (val_log - lo_log) / (hi_log - lo_log)
+            c.create_line(pad_l, y, split_x - 10, y, fill=RED if val_log == -6.0 else LINE, dash=(3, 3) if val_log == -6.0 else ())
+            c.create_text(pad_l - 6, y, text=lbl, fill=RED if val_log == -6.0 else DIM, font=(MONO, 7), anchor="e")
+
+        series = [
+            [(r["sample"], r["data"]["flux"]) for r in self.rows if r["feed"] == name and r["status"] != "error" and "sample" in r]
+            for name in ("primary", "secondary")
+        ]
+        all_t = [t for s in series for t, _ in s]
+        if all_t:
+            tmin, tmax = min(all_t), max(all_t)
+            tspan = max(1.0, tmax - tmin)
+            for s, col in zip(series, (MINT, BLUE)):
+                if not s:
+                    continue
+                pts = []
+                for t, v in sorted(s)[-120:]:
+                    lx = max(lo_log, min(hi_log, math.log10(max(1e-9, v))))
+                    x = pad_l + (split_x - 10 - pad_l) * ((t - tmin) / tspan) if len(s) > 1 else (pad_l + split_x - 10) / 2
+                    y = bot_y - (bot_y - top_y) * (lx - lo_log) / (hi_log - lo_log)
+                    pts.extend((x, y))
+                if len(pts) >= 4:
+                    c.create_line(*pts, fill=col, width=1.6)
+                elif len(pts) == 2:
+                    c.create_oval(pts[0] - 2.5, pts[1] - 2.5, pts[0] + 2.5, pts[1] + 2.5, fill=col, outline="")
+            self.viz_state.config(text=f"{len(all_t)} REAL SAMPLES", fg=MINT)
+
+        # Divider
+        c.create_line(split_x, 8, split_x, h - 8, fill=LINE_HI)
+
+        # Right panel: 4 real physical telemetry meters
+        m = self.live_metrics
+        xray_v = m["xray"]
+        kp_v = m["kp"]
+        prot_v = m["proton"]
+        bt_v = m["bt"]
+        bz_v = m["bz"]
+
+        meters = [
+            (
+                "XRAY",
+                (max(-8.0, min(-4.0, math.log10(max(1e-9, xray_v)))) + 8.0) / 4.0 if xray_v else 0.0,
+                flare_class(xray_v) if xray_v else "—",
+                bool(xray_v and xray_v >= 1e-6),
+            ),
+            (
+                "KP",
+                min(1.0, kp_v / 9.0) if kp_v is not None else 0.0,
+                f"{kp_v:.1f}" if kp_v is not None else "—",
+                bool(kp_v is not None and kp_v >= 5.0),
+            ),
+            (
+                "PROT",
+                (max(-2.0, min(3.0, math.log10(max(0.01, prot_v)))) + 2.0) / 5.0 if prot_v is not None else 0.0,
+                f"{prot_v:.1f}" if prot_v is not None else "—",
+                bool(prot_v is not None and prot_v >= 10.0),
+            ),
+            (
+                "IMF",
+                min(1.0, (bt_v or 0.0) / 25.0) if bt_v is not None else 0.0,
+                f"{bt_v:.1f}" if bt_v is not None else "—",
+                bool((bz_v is not None and bz_v <= -10.0) or (bt_v is not None and bt_v >= 15.0)),
+            ),
+        ]
+        avail_w = w - split_x - 16
+        bw = avail_w / len(meters)
+        for i, (mname, frac, vtxt, alert) in enumerate(meters):
+            x0 = split_x + 10 + i * bw + 3
+            x1 = x0 + max(8, bw - 8)
+            c.create_rectangle(x0, top_y, x1, bot_y, fill="#0c1722", outline=LINE)
+            if vtxt != "—":
+                y0 = bot_y - (bot_y - top_y) * max(0.04, frac)
+                c.create_rectangle(x0 + 1, y0, x1 - 1, bot_y - 1, fill=RED if alert else CYAN, outline="")
+            c.create_text((x0 + x1) / 2, bot_y + 9, text=mname, fill=DIM, font=(MONO, 7))
+            c.create_text((x0 + x1) / 2, top_y - 5, text=vtxt, fill=RED if alert else INK, font=(MONO, 7, "bold"))
 
     # ------------------------------------------------------------------
-    # SOLAR MONITOR (existing live tab, styled in XCOM palette)
+    # SOLAR & SPACE WEATHER MONITOR (existing live tab, upgraded to 6 feeds)
     # ------------------------------------------------------------------
     def build_live(self):
         title = box(self.live, BG)
         title.pack(fill="x")
-        label(title, "Solar monitor", 18, INK, True).pack(side="left")
+        label(title, "Solar & space-weather monitor", 18, INK, True).pack(side="left")
         self.session = ttk.Combobox(
             title, state="readonly", width=25, font=(MONO, 10)
         )
@@ -1304,7 +1535,7 @@ class App:
         self.info = label(self.live, "", 10, DIM, mono=True)
         self.info.pack(fill="x", pady=(0, 6))
         self.feedlines = []
-        for feed in FEEDS:
+        for _feed in FEEDS:
             l = label(self.live, "", 9, mono=True)
             l.pack(fill="x", pady=1)
             self.feedlines.append(l)
@@ -1324,7 +1555,6 @@ class App:
                 self.chart()
                 self.draw_image()
         self.worker = match(self.folder, self.workers)
-        remaining = ""
         if self.worker:
             p, minutes, start = self.worker
             elapsed = time.time() - start
@@ -1340,21 +1570,22 @@ class App:
             )
         self.state.config(text=remaining, fg=MINT if self.worker else DIM)
         self.pulse.config(
-            text="● MONITORING" if self.workers else ("● SCANNING" if self.busy else "● STANDBY"),
+            text="● LIVE WATCH" if self.workers else ("● RUNNING" if self.busy else "● STANDBY"),
             fg=GOLD if self.busy else (MINT if self.workers else CYAN),
         )
         self._set_intel(
-            "SOLAR",
+            "WATCH",
             "ACTIVE" if self.workers else ("COMPLETE" if (self.folder and (self.folder / "complete").exists()) else "IDLE"),
             MINT if self.workers else DIM,
         )
-        if not self.busy:
-            self._set_quick_busy(False)
+        self._update_status_badge()
+        self._update_stop_button()
         self.start_button.config(
             state="disabled" if self.workers or self.monitor else "normal"
         )
         self.start_button.config(bg=BAR if self.workers or self.monitor else GOLD)
         self.stop_button.config(state="normal" if self.worker else "disabled")
+
         last = self.rows[-1]["t"] if self.rows else None
         count = len({r.get("poll") for r in self.rows})
         err_count = sum(r["status"] == "error" for r in self.rows)
@@ -1368,17 +1599,23 @@ class App:
             text=msg + ("   •   Update overdue" if late else ""),
             fg=GOLD if late or self.bad else DIM,
         )
-        # Sustained consecutive feed error burst alert (only for active worker)
-        if self.worker and len(self.rows) >= 3 and all(r["status"] == "error" for r in self.rows[-3:]):
+
+        # Only trigger error-burst alert for active worker with >= 6 consecutive errors
+        if self.worker and len(self.rows) >= 6 and all(r["status"] == "error" for r in self.rows[-6:]):
             self.trigger_anomaly(
                 "SOLAR:ERR-BURST",
-                "3+ consecutive feed errors during live solar monitoring",
+                "6+ consecutive feed errors during live monitoring",
                 40.01,
                 -105.27,
             )
-        for i, name in enumerate(FEEDS):
-            row = next((r for r in reversed(self.rows) if r["feed"] == name), None)
-            name = ["GOES primary", "GOES secondary", "SDO image"][i]
+
+        feed_labels = ["GOES primary", "GOES secondary", "SDO image", "NOAA Kp", "GOES Protons", "RTSW IMF"]
+        stale_limits = [600, 600, 1800, 14400, 1800, 1800]
+        latest_xray = None
+
+        for i, feed_key in enumerate(FEEDS):
+            row = next((r for r in reversed(self.rows) if r["feed"] == feed_key), None)
+            name = feed_labels[i]
             status = "Waiting" if self.worker else "No data"
             color = DIM
             if i < 2:
@@ -1390,40 +1627,93 @@ class App:
                     color = GOLD
                 else:
                     stamp = row["sample"]
-                    if self.worker and time.time() - stamp > (1800 if i == 2 else 600):
+                    if self.worker and time.time() - stamp > stale_limits[i]:
                         status = "Stale"
                     if status == "Stale":
                         color = GOLD
+                    d = row["data"]
                     if i < 2:
-                        d = row["data"]
                         name = "GOES-" + str(d.get("satellite", "?"))
-                        flag = d.get(
-                            "electron_contaminaton", d.get("electron_contamination")
-                        )
+                        flag = d.get("electron_contaminaton", d.get("electron_contamination"))
+                        flux = d["flux"]
+                        cls = flare_class(flux)
                         self.readings[i].config(
-                            text=f"{name}      {d['flux']:.4e}"
-                            + ("   Flagged" if flag else "")
+                            text=f"{name}      {flux:.4e} ({cls})" + ("   Flagged" if flag else "")
                         )
+                        if i == 0 or latest_xray is None:
+                            latest_xray = flux
+                        self._set_intel("XRAY", f"{cls}", RED if flux >= 1e-6 else MINT)
                         if flag:
                             color = GOLD
                             status += " (contamination)"
+                            if self.worker:
+                                self.trigger_anomaly(
+                                    f"SOLAR:{name}:CONTAM",
+                                    f"{name} electron contamination flagged at {clock(stamp)} UTC",
+                                    40.01,
+                                    -105.27,
+                                )
+                        if self.worker and flux >= 1e-6:
                             self.trigger_anomaly(
-                                f"SOLAR:{name}:CONTAM",
-                                f"{name} electron contamination flagged at {clock(stamp)} UTC",
+                                f"SOLAR:{name}:{cls}:{clock(stamp)}",
+                                f"Live {name} flare: {flux:.2e} W/m² ({cls})",
                                 40.01,
                                 -105.27,
                             )
-                        if d["flux"] >= 1e-6:
-                            cls = "X" if d["flux"] >= 1e-4 else ("M" if d["flux"] >= 1e-5 else "C")
+                        elif self.worker:
+                            prior = [r["data"]["flux"] for r in self.rows if r["feed"] == feed_key and r["status"] != "error" and "data" in r][-15:-1]
+                            if len(prior) >= 5:
+                                med = statistics.median(prior)
+                                if med > 0 and flux >= med * 3.0 and flux >= 3e-7:
+                                    self.trigger_anomaly(
+                                        f"SOLAR:{name}:SURGE:{clock(stamp)}",
+                                        f"{name} X-ray surge {flux / med:.1f}× baseline ({cls})",
+                                        40.01,
+                                        -105.27,
+                                    )
+                    elif feed_key == "kp":
+                        kp = d["kp"]
+                        self.live_metrics["kp"] = kp
+                        status += f"  Kp={kp:.2f}"
+                        self._set_intel("KP", f"{kp:.2f}", RED if kp >= 5.0 else MINT)
+                        if self.worker and kp >= 5.0:
                             self.trigger_anomaly(
-                                f"SOLAR:{name}:{cls}:{clock(stamp)}",
-                                f"{name} X-ray flux {d['flux']:.2e} W/m² ({cls}-class)",
+                                f"SOLAR:KP:{kp:.1f}:{clock(stamp)}",
+                                f"Geomagnetic storm Kp={kp:.2f} (NOAA G1+ threshold)",
+                                40.01,
+                                -105.27,
+                            )
+                    elif feed_key == "proton":
+                        pf = d["flux"]
+                        self.live_metrics["proton"] = pf
+                        status += f"  {pf:.2f} pfu (>=10 MeV)"
+                        self._set_intel("PROTON", f"{pf:.1f}", RED if pf >= 10.0 else MINT)
+                        if self.worker and pf >= 10.0:
+                            self.trigger_anomaly(
+                                f"SOLAR:PROTON:{clock(stamp)}",
+                                f"Solar radiation storm >=10 MeV protons: {pf:.1f} pfu (NOAA S1+)",
+                                40.01,
+                                -105.27,
+                            )
+                    elif feed_key == "mag":
+                        bt, bz = d["bt"], d["bz_gsm"]
+                        self.live_metrics["bt"] = bt
+                        self.live_metrics["bz"] = bz
+                        status += f"  Bt={bt:.1f} nT  Bz={bz:+.1f} nT ({d.get('source', 'RTSW')})"
+                        alert = bz <= -10.0 or bt >= 15.0
+                        self._set_intel("IMF", f"{bt:.1f}/{bz:+.1f}", RED if alert else MINT)
+                        if self.worker and alert:
+                            self.trigger_anomaly(
+                                f"SOLAR:IMF:{clock(stamp)}",
+                                f"Interplanetary shock/southward IMF: Bt={bt:.1f} nT, Bz={bz:+.1f} nT",
                                 40.01,
                                 -105.27,
                             )
                     status += f"    /    {'File updated' if i == 2 else 'Observed'} {clock(stamp)} UTC"
                 status += f"    /    Checked {clock(row['t'])} UTC"
-            self.feedlines[i].config(text=f"{name}     {status}", fg=color)
+            self.feedlines[i].config(text=f"{name:15s}  {status}", fg=color)
+
+        self.live_metrics["xray"] = latest_xray
 
     def draw_image(self):
         c = self.image
@@ -1473,7 +1763,7 @@ class App:
                     "electron_contaminaton", r["data"].get("electron_contamination")
                 )
             }
-            for name in FEEDS[:2]
+            for name in ("primary", "secondary")
         ]
         points = [p for s in series for p in s.items()]
         if not points or h < 35:
@@ -1557,15 +1847,20 @@ class App:
             while not self.stream_events.empty():
                 kind, payload = self.stream_events.get()
                 if kind == "line":
-                    append_line(self.geo_area, payload)
-                    self._parse_telemetry_line(payload)
+                    line, is_live = payload
+                    append_line(self.geo_area, line)
+                    self._parse_telemetry_line(line, is_live=is_live)
                 elif kind == "done":
-                    key, result, rc = payload
+                    key, result, rc, is_live = payload
                     self.results[key] = result
                     self.busy = None
+                    self._parse_tool_viz(key, result)
                     self._set_quick_busy(False)
                     status = "COMPLETE" if rc == 0 else f"FAILED ({rc})"
-                    append_line(self.geo_area, f"=== [{clock(time.time())} UTC] {TOOLS[key][0].upper()} {status} ===\n")
+                    append_line(
+                        self.geo_area,
+                        f"=== [{clock(time.time())} UTC] {TOOLS[key][0].upper()} {status} ===\n",
+                    )
                     if self.key not in ("live", "geoscape") and hasattr(self, "run_button"):
                         self.run_button.config(state="normal")
                         if self.key == key:
@@ -1575,7 +1870,11 @@ class App:
                 key, result = self.events.get()
                 self.results[key] = result
                 self.busy = None
+                self._parse_tool_viz(key, result)
                 self._set_quick_busy(False)
+                if self.active_is_live:
+                    for line in result.splitlines():
+                        self._parse_telemetry_line(line, is_live=True)
                 if self.key not in ("live", "geoscape") and hasattr(self, "run_button"):
                     self.run_button.config(state="normal")
                     if self.key == key:
@@ -1605,7 +1904,7 @@ class App:
             )
             self.start_button.config(state="disabled")
             self.follow = True
-            self.state.config(text="Starting solar monitor…")
+            self.state.config(text="Starting live monitor…")
         except ValueError:
             messagebox.showerror("Duration", "Enter 1–1440 whole minutes.")
         except OSError as e:
@@ -1649,6 +1948,7 @@ class App:
         win.title("Poll log  /  " + self.folder.name)
         win.geometry("830x460")
         win.configure(bg=BG)
+        apply_dark_titlebar(win)
         area = output(win)
         write(
             area,
@@ -1679,48 +1979,68 @@ class App:
         self.tools.pack(fill="both", expand=True)
         name, desc = TOOLS[key]
         label(self.tools, name.upper(), 18, CYAN, True).pack(anchor="w")
-        label(self.tools, desc, 10, DIM, wraplength=670, justify="left").pack(
-            anchor="w", pady=(5, 16)
+        label(self.tools, desc, 10, DIM, wraplength=740, justify="left").pack(
+            anchor="w", pady=(5, 14)
         )
         form = box(self.tools, BG)
-        form.pack(fill="x")
+        form.pack(fill="x", pady=(0, 6))
+        live_row = box(self.tools, BG)
+        live_row.pack(fill="x", pady=(0, 4))
         self.fields = {}
+        self.file_vars = {}
 
-        def field(title, value, choices=None):
-            label(form, title, 10, DIM).pack(side="left", padx=(0, 6))
+        def field(parent, title, value, choices=None, width=12):
+            label(parent, title, 9, DIM).pack(side="left", padx=(0, 5))
             widget = (
-                ttk.Combobox(form, values=choices, state="readonly", width=9)
+                ttk.Combobox(parent, values=choices, state="readonly", width=width)
                 if choices
-                else tk.Entry(form, width=12, font=(MONO, 10), bg=BAR, fg=INK, insertbackground=CYAN, relief="flat")
+                else tk.Entry(parent, width=width, font=(MONO, 10), bg=BAR, fg=INK, insertbackground=CYAN, relief="flat")
             )
             if choices:
                 widget.set(value)
             else:
                 widget.insert(0, value)
-            widget.pack(side="left", padx=(0, 14))
+            widget.pack(side="left", padx=(0, 12))
             self.fields[title] = widget
+
+        def file_picker(parent, title, filetypes):
+            var = tk.StringVar()
+            self.file_vars[title] = var
+
+            def pick():
+                chosen = filedialog.askopenfilename(filetypes=filetypes)
+                if chosen:
+                    var.set(chosen)
+
+            button(parent, title, pick).pack(side="left", padx=(0, 6))
+            lbl = label(parent, "", 8, MINT, mono=True)
+            lbl.pack(side="left", padx=(0, 10))
+
+            def update_lbl(*_a):
+                val = var.get()
+                lbl.config(text=Path(val).name if val else "")
+
+            var.trace_add("write", update_lbl)
 
         self.option = tk.BooleanVar()
         self.archive = tk.StringVar()
         if key == "voyager":
-
             def browse():
-                self.archive.set(
-                    filedialog.askopenfilename(filetypes=[("Voyager HDF5", "*.h5")])
-                )
+                self.archive.set(filedialog.askopenfilename(filetypes=[("Voyager HDF5", "*.h5")]))
 
             button(form, "Choose HDF5", browse).pack(side="left")
-            button(form, "Use download", lambda: self.archive.set("")).pack(
-                side="left", padx=8
-            )
-            label(self.tools, textvariable=self.archive, wraplength=640).pack(
-                anchor="w"
-            )
+            button(form, "Use download", lambda: self.archive.set("")).pack(side="left", padx=8)
+            label(self.tools, textvariable=self.archive, wraplength=640, mono=True, color=MINT, size=8).pack(anchor="w")
         if key == "seti-scan":
-            field("Target", "PROXCEN")
-            field("Min SNR", "8")
+            field(form, "Target", "PROXCEN")
+            field(form, "Min SNR", "8", width=7)
+            field(form, "Freq MHz", "1420.405751", width=12)
+            file_picker(live_row, "IQ / Hits CSV", [("IQ / Hits CSV", "*.cu8 *.iq *.bin *.csv"), ("All files", "*.*")])
+            field(live_row, "RTL-TCP", "", width=16)
         if key == "field-watch":
-            field("CO (ppm)", "0")
+            field(form, "CO (ppm)", "0", width=8)
+            field(live_row, "dump1090", "", width=16)
+            file_picker(live_row, "Telemetry CSV", [("CSV", "*.csv"), ("All files", "*.*")])
         if key in ("seti-scan", "field-watch"):
             tk.Checkbutton(
                 form,
@@ -1733,10 +2053,27 @@ class App:
                 activeforeground=GOLD,
             ).pack(side="left")
         if key == "entropy-epoch":
-            field("Trials", "40")
-            field("Mode", "sim", ["sim", "jitter"])
+            field(form, "Trials", "40", width=8)
+            field(form, "Mode", "sim", ["sim", "os", "jitter", "device"], width=9)
+            file_picker(live_row, "Device file", [("All files", "*.*")])
+        if key == "sandbox-test":
+            field(live_row, "Optical TCP", "", width=16)
+            file_picker(live_row, "Bits file", [("All files", "*.*")])
+        if key == "null-manifold":
+            file_picker(live_row, "Background CSV", [("CSV", "*.csv"), ("All files", "*.*")])
+            file_picker(live_row, "Candidate CSV", [("CSV", "*.csv"), ("All files", "*.*")])
+        if key == "entangled-litmus":
+            file_picker(live_row, "Trials CSV", [("CSV", "*.csv"), ("All files", "*.*")])
+        if key == "unitary-veto":
+            file_picker(live_row, "Signal CSV", [("CSV", "*.csv"), ("All files", "*.*")])
+            file_picker(live_row, "Catalog CSV", [("CSV", "*.csv"), ("All files", "*.*")])
+        if key == "quarantine-test":
+            file_picker(live_row, "Payload file", [("All files", "*.*")])
+        if key == "neuro-loop":
+            file_picker(live_row, "Observations CSV", [("CSV", "*.csv"), ("All files", "*.*")])
+
         runbar = box(self.tools, BG)
-        runbar.pack(fill="x", pady=14)
+        runbar.pack(fill="x", pady=12)
         self.run_button = button(runbar, "Run " + name, self.run, True)
         self.run_button.pack(side="left")
         if self.busy:
@@ -1754,13 +2091,27 @@ class App:
         key = self.key
         args = [self.exe, key]
         values = {k: v.get().strip() for k, v in self.fields.items()}
-        if key == "voyager" and self.archive.get():
-            args.append(self.archive.get())
+        fvals = {k: v.get().strip() for k, v in getattr(self, "file_vars", {}).items()}
+        is_live = False
+
+        if key == "voyager":
+            is_live = True
+            if self.archive.get():
+                args.append(self.archive.get())
         if key == "entropy-epoch":
             n = int(values["Trials"])
             if not 10 <= n <= 10000:
                 raise ValueError("Choose 10–10000 trials.")
-            args += ["--trials", str(n), "--mode", values["Mode"]]
+            mode = values["Mode"]
+            args += ["--trials", str(n), "--mode", mode]
+            if mode == "device":
+                dev = fvals.get("Device file", "")
+                if not dev:
+                    raise ValueError("Choose a device file for mode 'device'.")
+                args += ["--device", dev]
+                is_live = True
+            elif mode in ("os", "jitter"):
+                is_live = True
         if key in ("seti-scan", "field-watch"):
             scan = key == "seti-scan"
             if scan:
@@ -1775,6 +2126,56 @@ class App:
             args += ["--snr" if scan else "--co-ppm", str(num)]
             if self.option.get():
                 args.append("--inject-test" if scan else "--adsb-match")
+            if scan:
+                if values.get("Freq MHz"):
+                    fm = float(values["Freq MHz"])
+                    if not math.isfinite(fm) or fm <= 0:
+                        raise ValueError("Enter a positive frequency in MHz.")
+                    args += ["--freq-mhz", str(fm)]
+                if values.get("RTL-TCP"):
+                    args += ["--rtl-tcp", values["RTL-TCP"]]
+                    is_live = True
+                iq_or_csv = fvals.get("IQ / Hits CSV", "")
+                if iq_or_csv:
+                    flag = "--hits-csv" if iq_or_csv.lower().endswith(".csv") else "--iq-file"
+                    args += [flag, iq_or_csv]
+                    is_live = True
+            else:
+                if values.get("dump1090"):
+                    args += ["--adsb-addr", values["dump1090"]]
+                    is_live = True
+                if fvals.get("Telemetry CSV"):
+                    args += ["--telemetry-csv", fvals["Telemetry CSV"]]
+                    is_live = True
+        if key == "sandbox-test":
+            if values.get("Optical TCP"):
+                args += ["--optical-tcp", values["Optical TCP"]]
+                is_live = True
+            if fvals.get("Bits file"):
+                args += ["--bits-file", fvals["Bits file"]]
+                is_live = True
+        if key == "null-manifold":
+            if fvals.get("Background CSV") and fvals.get("Candidate CSV"):
+                args += ["--bg-csv", fvals["Background CSV"], "--candidate-csv", fvals["Candidate CSV"]]
+                is_live = True
+        if key == "entangled-litmus" and fvals.get("Trials CSV"):
+            args += ["--trials-csv", fvals["Trials CSV"]]
+            is_live = True
+        if key == "unitary-veto":
+            if fvals.get("Signal CSV"):
+                args += ["--signal-csv", fvals["Signal CSV"]]
+                is_live = True
+            if fvals.get("Catalog CSV"):
+                args += ["--catalog-csv", fvals["Catalog CSV"]]
+                is_live = True
+        if key == "quarantine-test" and fvals.get("Payload file"):
+            args += ["--payload-file", fvals["Payload file"]]
+            is_live = True
+        if key == "neuro-loop" and fvals.get("Observations CSV"):
+            args += ["--obs-csv", fvals["Observations CSV"]]
+            is_live = True
+
+        self._next_is_live = is_live
         return args
 
     def run(self):
@@ -1785,6 +2186,7 @@ class App:
             return
         key = self.key
         self.busy = key
+        self.active_is_live = getattr(self, "_next_is_live", False)
         self.active_op = key
         self.active_op_start = time.time()
         self.active_links = list(TOOL_LINKS.get(key, TOOL_LINKS["demo"]))
