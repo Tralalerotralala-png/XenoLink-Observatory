@@ -521,8 +521,10 @@ impl AegisIsolatedRunner {
                     if Instant::now() >= deadline {
                         let _ = child.kill();
                         let _ = child.wait();
-                        let mode = parent_job_tag
-                            .unwrap_or_else(|| "os-child-process".to_string());
+                        let mode = match &parent_job_tag {
+                            Some(tag) => tag.clone(),
+                            None => "os-child-process".to_string(),
+                        };
                         return Err(SandboxError::IsolatedHalt {
                             reason: Box::new(SandboxError::TimeoutExceeded {
                                 elapsed_ms: self.policy.max_wall_ms.saturating_add(1_500),
