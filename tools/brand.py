@@ -183,87 +183,53 @@ def write_svg(path, w, h, segments, stroke, gap, accent_segments=(), accent_stro
 
 # =============================================================================
 # EMBLEM (mark.png, mark.svg, xenolink.ico)
-# Symmetrical Yautja-inspired crimson alien sigil built strictly from razor
-# blade segments with detached chevron forks and reticle corner brackets.
+# Classic split-X insignia restored from v0.4.0 (5e04fca): crimson ring
+# (#f12138), obsidian core (#07080a), four warm-white (#fff9f4) split-X wings,
+# and crimson center diamond.
 # =============================================================================
 MARK_W, MARK_H = 1024, 1024
-U = 84.0
-CX, CY = MARK_W / 2.0, MARK_H / 2.0
+CLASSIC_RED = "#f12138"
+CLASSIC_WHITE = "#fff9f4"
+CLASSIC_CORE = "#07080a"
+WING_BASE = [(0, 4), (0, 123), (90, 258), (232, 304), (76, 22), (46, 0)]
+DIAMOND_PTS = [(512, 445), (562, 512), (512, 579), (462, 512)]
 
-
-def mpt(gx, gy):
-    return (CX + gx * U, CY + gy * U)
-
-
-def mseg(x1, y1, x2, y2):
-    a = mpt(x1, y1)
-    b = mpt(x2, y2)
-    return (a[0], a[1], b[0], b[1])
-
-
-mark_segments = [
-    # Central hollow alien diamond core
-    mseg(0.0, -1.55, -1.55, 0.0),
-    mseg(0.0, -1.55, 1.55, 0.0),
-    mseg(-1.55, 0.0, 0.0, 1.55),
-    mseg(1.55, 0.0, 0.0, 1.55),
-    # Four outer diagonal X-blades
-    mseg(-1.60, -1.60, -3.50, -3.50),
-    mseg(1.60, -1.60, 3.50, -3.50),
-    mseg(-1.60, 1.60, -3.50, 3.50),
-    mseg(1.60, 1.60, 3.50, 3.50),
-    # Upper & lower forked Y-crown/tail prongs
-    mseg(0.0, -1.55, 0.0, -4.35),
-    mseg(0.0, 1.55, 0.0, 4.35),
-    mseg(-1.82, -4.25, -0.44, -2.87),
-    mseg(1.82, -4.25, 0.44, -2.87),
-    mseg(-1.82, 4.25, -0.44, 2.87),
-    mseg(1.82, 4.25, 0.44, 2.87),
-    # Left & right horizontal wing bars with detached V-spurs
-    mseg(-1.55, 0.0, -4.35, 0.0),
-    mseg(1.55, 0.0, 4.35, 0.0),
-    mseg(-4.25, -1.82, -2.87, -0.44),
-    mseg(-4.25, 1.82, -2.87, 0.44),
-    mseg(4.25, -1.82, 2.87, -0.44),
-    mseg(4.25, 1.82, 2.87, 0.44),
-]
-
-mark_accents = [
-    mseg(-4.95, -3.55, -4.95, -4.95),
-    mseg(-4.95, -4.95, -3.55, -4.95),
-    mseg(4.95, -3.55, 4.95, -4.95),
-    mseg(4.95, -4.95, 3.55, -4.95),
-    mseg(-4.95, 3.55, -4.95, 4.95),
-    mseg(-4.95, 4.95, -3.55, 4.95),
-    mseg(4.95, 3.55, 4.95, 4.95),
-    mseg(4.95, 4.95, 3.55, 4.95),
-]
-
-mark_img = render_alien_segments(
-    (MARK_W, MARK_H),
-    mark_segments,
-    stroke=34.0,
-    gap=17.5,
-    glow_radius=24,
-    accent_segments=mark_accents,
-    accent_stroke=14.0,
-    bg=True,
-    ss=2,
-)
+mark_img = Image.new("RGBA", (MARK_W, MARK_H))
+md = ImageDraw.Draw(mark_img)
+md.ellipse((18, 18, 1005, 1005), fill=CLASSIC_RED)
+md.ellipse((94, 94, 929, 929), fill=CLASSIC_CORE)
+for sign in (1, -1):
+    for side in (1, -1):
+        md.polygon(
+            [(512 + x * side, 512 + y * sign) for x, y in WING_BASE],
+            fill=CLASSIC_WHITE,
+        )
+md.polygon(DIAMOND_PTS, fill=CLASSIC_RED)
 mark_img.resize((512, 512), Image.Resampling.LANCZOS).save(assets / "mark.png")
 mark_img.save(
     assets / "xenolink.ico",
     sizes=[(i, i) for i in (16, 20, 24, 32, 40, 48, 64, 96, 128, 256)],
 )
-write_svg(
-    assets / "mark.svg",
-    MARK_W,
-    MARK_H,
-    mark_segments,
-    stroke=34.0,
-    gap=17.5,
-    accent_segments=mark_accents,
-    accent_stroke=14.0,
+
+svg_wings = []
+for sign in (1, -1):
+    for side in (1, -1):
+        pts_str = " ".join(f"{512 + x * side},{512 + y * sign}" for x, y in WING_BASE)
+        svg_wings.append(f'  <polygon points="{pts_str}" fill="{CLASSIC_WHITE}"/>')
+diamond_str = " ".join(f"{x},{y}" for x, y in DIAMOND_PTS)
+(assets / "mark.svg").write_text(
+    "\n".join(
+        [
+            f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {MARK_W} {MARK_H}" width="{MARK_W}" height="{MARK_H}">',
+            f'  <circle cx="511.5" cy="511.5" r="493.5" fill="{CLASSIC_RED}"/>',
+            f'  <circle cx="511.5" cy="511.5" r="417.5" fill="{CLASSIC_CORE}"/>',
+            *svg_wings,
+            f'  <polygon points="{diamond_str}" fill="{CLASSIC_RED}"/>',
+            "</svg>",
+        ]
+    )
+    + "\n",
+    encoding="utf8",
 )
 
 # =============================================================================
@@ -409,5 +375,5 @@ write_svg(
     tip_ratio=1.55,
 )
 print(
-    f"Generated upgraded Yautja mark.png, mark.svg, xenolink.ico, wordmark.png ({wm_w}x{wm_h}), wordmark.svg"
+    f"Generated classic split-X mark.png, mark.svg, xenolink.ico, and wordmark.png ({wm_w}x{wm_h}), wordmark.svg"
 )

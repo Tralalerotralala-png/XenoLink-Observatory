@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 import gui  # noqa: E402
 
-exe = ROOT / "target/release/xenolink.exe"
+exe = ROOT / "target/release" / ("xenolink.exe" if sys.platform == "win32" else "xenolink")
 root = gui.tk.Tk()
 root.withdraw()
 
@@ -29,6 +29,15 @@ with tempfile.TemporaryDirectory() as tmp:
     gui.HOME = Path(tmp) / "Documents/XenoLink"
     app = gui.App(root, exe)
     assert not app.rows
+    assert len(app.icons) == 10, len(app.icons)
+    assert set(gui.TOOL_HELP.keys()).issubset(app.help_badges.keys())
+    for key, badge in app.help_badges.items():
+        badge._show()
+        root.update()
+        assert badge.tip is not None, key
+        badge._hide()
+    app.nav["geoscape"].invoke()
+    root.update()
     for key in gui.TOOLS:
         app.nav[key].invoke()
         if key == "voyager":

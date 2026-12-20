@@ -214,16 +214,17 @@ pub fn cu8_bytes_to_iq(raw: &[u8]) -> Vec<(f64, f64)> {
         .collect()
 }
 
-/// Runs a Hann-windowed complex DFT over captured IQ samples (up to 4096 samples)
-/// and extracts narrowband peaks above `min_snr` along with a postage-stamp capture.
+/// Runs a Hann-windowed radix-2 complex FFT over captured IQ samples (up to 4096 samples,
+/// truncated to the largest power of two) and extracts narrowband peaks above `min_snr` along
+/// with a postage-stamp capture.
 pub fn extract_narrowband_hits(
     iq: &[(f64, f64)],
     center_freq_mhz: f64,
     sample_rate_hz: f64,
     min_snr: f64,
 ) -> (Vec<NarrowbandHit>, VoltagePostageStamp) {
-    let n = iq.len().min(4096);
-    if n < 8 || sample_rate_hz <= 0.0 {
+    let raw_n = iq.len().min(4096);
+    if raw_n < 8 || sample_rate_hz <= 0.0 {
         return (
             Vec::new(),
             VoltagePostageStamp {
@@ -235,10 +236,11 @@ pub fn extract_narrowband_hits(
             },
         );
     }
+    // Truncate to largest power of two <= raw_n for O(N log N) radix-2 Cooley-Tukey FFT.
+    let n = 1usize << (usize::BITS - 1 - raw_n.leading_zeros());
 
-    // Apply Hann window and compute full complex DFT power spectrum.
-    let inv_n = 1.0 / (n as f64);
-    let windowed: Vec<(f64, f64)> = iq[..n]
+    // Apply Hann window and compute in-place radix-2 FFT power spectrum.
+    let mut buf: Vec<(f64, f64)> = iq[..n]
         .iter()
         .enumerate()
         .map(|(t, &(re, im))| {
@@ -246,19 +248,8 @@ pub fn extract_narrowband_hits(
             (re * w, im * w)
         })
         .collect();
-
-    let mut power = Vec::with_capacity(n);
-    for k in 0..n {
-        let mut s_re = 0.0;
-        let mut s_im = 0.0;
-        for (t, &(re, im)) in windowed.iter().enumerate() {
-            let angle = -2.0 * PI * (k as f64) * (t as f64) * inv_n;
-            let (sin_a, cos_a) = angle.sin_cos();
-            s_re += re * cos_a - im * sin_a;
-            s_im += re * sin_a + im * cos_a;
-        }
-        power.push(s_re * s_re + s_im * s_im);
-    }
+    fft_radix2(&mut buf);
+    let power: Vec<f64> = buf.iter().map(|&(re, im)| re * re + im * im).collect();
 
     // Estimate noise floor using median power (robust against strong narrowband spikes).
     let mut sorted = power.clone();
@@ -310,6 +301,50 @@ pub fn extract_narrowband_hits(
             .collect(),
     };
     (hits, stamp)
+}
+
+/// In-place iterative radix-2 Cooley-Tukey FFT (`buf.len()` must be a power of two).
+fn fft_radix2(buf: &mut [(f64, f64)]) {
+    let n = buf.len();
+    if n <= 1 {
+        return;
+    }
+    // Bit-reversal permutation.
+    let mut j = 0usize;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while j & bit != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j ^= bit;
+        if i < j {
+            buf.swap(i, j);
+        }
+    }
+    // Butterfly stages.
+    let mut len = 2usize;
+    while len <= n {
+        let ang = -2.0 * PI / (len as f64);
+        let (wlen_im, wlen_re) = ang.sin_cos();
+        let half = len / 2;
+        for chunk in buf.chunks_exact_mut(len) {
+            let (mut w_re, mut w_im) = (1.0, 0.0);
+            for k in 0..half {
+                let (u_re, u_im) = chunk[k];
+                let (v_re_raw, v_im_raw) = chunk[k + half];
+                let v_re = v_re_raw * w_re - v_im_raw * w_im;
+                let v_im = v_re_raw * w_im + v_im_raw * w_re;
+                chunk[k] = (u_re + v_re, u_im + v_im);
+                chunk[k + half] = (u_re - v_re, u_im - v_im);
+                let next_w_re = w_re * wlen_re - w_im * wlen_im;
+                let next_w_im = w_re * wlen_im + w_im * wlen_re;
+                w_re = next_w_re;
+                w_im = next_w_im;
+            }
+        }
+        len <<= 1;
+    }
 }
 
 fn estimate_peak_drift_hz_per_s(iq: &[(f64, f64)], sample_rate_hz: f64) -> f64 {
@@ -526,11 +561,14 @@ pub fn fetch_dump1090_adsb(addr: &str) -> Result<usize, String> {
         .read_to_string(&mut response)
         .map_err(|e| format!("read dump1090 response: {e}"))?;
 
-    let body = response
+    let (headers, body) = response
         .split_once("\r\n\r\n")
         .or_else(|| response.split_once("\n\n"))
-        .map(|(_, b)| b)
         .ok_or_else(|| "invalid HTTP response from dump1090".to_string())?;
+    let status_line = headers.lines().next().unwrap_or("");
+    if !status_line.contains(" 200") {
+        return Err(format!("dump1090 returned non-200 HTTP status: '{status_line}'"));
+    }
 
     // Minimal dependency-free count of `"hex"` entries inside `"aircraft":[...]`.
     let aircraft_section = body
@@ -1023,5 +1061,56 @@ mod tests {
         assert!((te - fe).abs() < 1e-9);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fft_radix2_matches_naive_dft() {
+        let n = 64usize;
+        let signal: Vec<(f64, f64)> = (0..n)
+            .map(|t| {
+                let x = t as f64 / n as f64;
+                let a1 = 2.0 * PI * 7.0 * x;
+                let a2 = 2.0 * PI * 19.0 * x;
+                (
+                    1.2 * a1.cos() + 0.5 * a2.sin() - 0.1 * x,
+                    1.2 * a1.sin() - 0.4 * a2.cos() + 0.2 * x,
+                )
+            })
+            .collect();
+
+        let mut fft_out = signal.clone();
+        fft_radix2(&mut fft_out);
+
+        let inv_n = 1.0 / n as f64;
+        for (k, &(f_re, f_im)) in fft_out.iter().enumerate() {
+            let mut d_re = 0.0;
+            let mut d_im = 0.0;
+            for (t, &(re, im)) in signal.iter().enumerate() {
+                let angle = -2.0 * PI * (k as f64) * (t as f64) * inv_n;
+                let (sin_a, cos_a) = angle.sin_cos();
+                d_re += re * cos_a - im * sin_a;
+                d_im += re * sin_a + im * cos_a;
+            }
+            assert!(
+                (f_re - d_re).abs() < 1e-9 && (f_im - d_im).abs() < 1e-9,
+                "bin {k} mismatch: fft=({f_re}, {f_im}) dft=({d_re}, {d_im})"
+            );
+        }
+    }
+
+    #[test]
+    fn dump1090_rejects_non_200_status() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut req = [0u8; 256];
+            let _ = sock.read(&mut req);
+            let resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n\r\n{\"aircraft\":[]}";
+            sock.write_all(resp.as_bytes()).unwrap();
+        });
+        let err = fetch_dump1090_adsb(&addr).unwrap_err();
+        server.join().unwrap();
+        assert!(err.contains("non-200"), "unexpected error: {err}");
     }
 }

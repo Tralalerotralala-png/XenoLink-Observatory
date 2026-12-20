@@ -4,11 +4,13 @@ from pathlib import Path
 import sys
 
 prefix = Path(sys.base_prefix)
-out = ["XenoLink Observatory | Windows distribution", Path("LICENSE").read_text()]
-for name, path in [
-    ("Python " + sys.version.split()[0], prefix / "LICENSE.txt"),
-    ("Tcl/Tk", prefix / "tcl/tk9.0/demos/license.terms"),
-]:
+tk_candidates = [prefix / "tcl/tk9.0/demos/license.terms", *sorted(prefix.glob("tcl/tk*/demos/license.terms"))]
+tk_license = next((p for p in tk_candidates if p.is_file()), None)
+out = ["XenoLink Observatory | Windows distribution", Path("LICENSE").read_text(encoding="utf8")]
+sources = [("Python " + sys.version.split()[0], prefix / "LICENSE.txt")]
+if tk_license is not None:
+    sources.append(("Tcl/Tk", tk_license))
+for name, path in sources:
     out.extend([name, path.read_text(encoding="utf8")])
 for name in ["pillow", "psutil", "numpy", "h5py", "hdf5plugin", "pyinstaller", "packaging"]:
     package = distribution(name)

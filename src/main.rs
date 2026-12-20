@@ -26,9 +26,25 @@ use xenolink::rosetta_compiler::{
 use xenolink::xeno_decoder::{BarycentricHit, CrossEpochMatcher, XenoDecoder};
 use xenolink::SplitMix64;
 
+fn python_command() -> std::process::Command {
+    #[cfg(unix)]
+    {
+        if std::process::Command::new("python3")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            return std::process::Command::new("python3");
+        }
+    }
+    std::process::Command::new("python")
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
-    let cmd = args.get(1).map(String::as_str).unwrap_or("demo");
+    let cmd = args.get(1).map(String::as_str).unwrap_or("help");
 
     match cmd {
         "gui" => {
@@ -37,7 +53,7 @@ fn main() {
                 Ok(p) => p,
                 Err(e) => fail_exit(format!("Cannot locate XenoLink executable: {e}")),
             };
-            let mut child = match std::process::Command::new("python")
+            let mut child = match python_command()
                 .args(["-P", "-X", "utf8", "-"])
                 .arg(exe_path)
                 .stdin(std::process::Stdio::piped())
@@ -54,8 +70,8 @@ fn main() {
             };
             if let Err(e) = writeln!(
                 pipe,
-                "embedded = {{'mark.png':bytes({:?}), 'wordmark.png':bytes({:?}), 'anomaly.wav':bytes({:?})}}",
-                include_bytes!("../assets/mark.png"),
+                "embedded = {{'xenolink.ico':bytes({:?}), 'wordmark.png':bytes({:?}), 'anomaly.wav':bytes({:?})}}",
+                include_bytes!("../assets/xenolink.ico"),
                 include_bytes!("../assets/wordmark.png"),
                 include_bytes!("../assets/anomaly.wav")
             ) {
@@ -74,7 +90,7 @@ fn main() {
             }
         }
         "live" => {
-            let status = match std::process::Command::new("python")
+            let status = match python_command()
                 .args(["-I", "-c", include_str!("live.py")])
                 .args(&args[2..])
                 .status()
@@ -128,24 +144,33 @@ fn main() {
         "quarantine-test" => run_quarantine_test(&args[2..]),
         "neuro-loop" => run_neuro_loop(&args[2..]),
         "demo" => {
-            println!("=== XenoLink v0.4 | Simulated demonstrations ===\n");
-            run_seti_scan(&["--target".into(), "PROXCEN".into(), "--inject-test".into()]);
+            let sim = ["--simulate".to_string()];
+            println!(
+                "=== XenoLink v{} | Offline verification suite (synthetic) ===\n",
+                env!("CARGO_PKG_VERSION")
+            );
+            run_seti_scan(&[
+                "--target".into(),
+                "PROXCEN".into(),
+                "--inject-test".into(),
+                "--simulate".into(),
+            ]);
             sep();
-            run_field_watch(&[]);
+            run_field_watch(&sim);
             sep();
             run_entropy_epoch(&["--trials".into(), "40".into(), "--mode".into(), "sim".into()]);
             sep();
-            run_sandbox_test(&[]);
+            run_sandbox_test(&sim);
             sep();
-            run_null_manifold(&[]);
+            run_null_manifold(&sim);
             sep();
-            run_entangled_litmus(&[]);
+            run_entangled_litmus(&sim);
             sep();
-            run_unitary_veto(&[]);
+            run_unitary_veto(&sim);
             sep();
-            run_quarantine_test(&[]);
+            run_quarantine_test(&sim);
             sep();
-            run_neuro_loop(&[]);
+            run_neuro_loop(&sim);
         }
         other => {
             eprintln!("Unknown subcommand '{}'.\n", other);
@@ -160,22 +185,22 @@ fn sep() {
 }
 
 fn print_usage() {
-    println!("XenoLink v0.4 CLI");
+    println!("XenoLink v{} CLI", env!("CARGO_PKG_VERSION"));
     println!("Usage:");
     println!("  xenolink gui (desktop observatory)");
-    println!("  xenolink live [minutes] (GOES X-rays and SDO solar images, default 3)");
-    println!("  xenolink voyager [archive.h5] (public Voyager 1 recording, requires uv)");
-    println!("  xenolink demo");
-    println!("  xenolink seti-scan [--target NAME] [--snr F64] [--inject-test]");
-    println!("           [--rtl-tcp HOST:PORT --freq-mhz F64 --sample-rate-hz U32] [--iq-file PATH] [--hits-csv PATH]");
-    println!("  xenolink field-watch [--adsb-match] [--co-ppm F64] [--telemetry-csv PATH] [--adsb-addr HOST:PORT]");
+    println!("  xenolink live [minutes] (6 NOAA/NASA feeds: GOES X-rays, SDO 171A, Kp, protons, RTSW mag; default 3)");
+    println!("  xenolink voyager [file.h5] [--verify-voyager] [--verify-sha256 HEX] [--mask-center N] (HDF5 filterbank analyzer, requires uv)");
+    println!("  xenolink demo (run all 9 offline verification benchmarks)");
+    println!("  xenolink seti-scan [--target NAME] [--snr F64] [--inject-test] [--simulate]");
+    println!("           [--rtl-tcp HOST:PORT --freq-mhz F64 --sample-rate-hz U32] [--iq-file PATH] [--off-source-iq PATH] [--hits-csv PATH]");
+    println!("  xenolink field-watch [--adsb-match] [--co-ppm F64] [--telemetry-csv PATH] [--adsb-addr HOST:PORT] [--simulate]");
     println!("  xenolink entropy-epoch [--trials N] [--mode os|device|jitter|sim] [--device PATH]");
-    println!("  xenolink sandbox-test [--bits 0101...] [--bits-file PATH] [--optical-tcp HOST:PORT]");
-    println!("  xenolink null-manifold [--bg-csv PATH] [--candidate-csv PATH]");
-    println!("  xenolink entangled-litmus [--trials-csv PATH]");
-    println!("  xenolink unitary-veto [--signal-csv PATH] [--catalog-csv PATH]");
-    println!("  xenolink quarantine-test [--payload-file PATH]");
-    println!("  xenolink neuro-loop [--obs-csv PATH]");
+    println!("  xenolink sandbox-test [--bits 0101...] [--bits-file PATH] [--optical-tcp HOST:PORT] [--simulate]");
+    println!("  xenolink null-manifold [--bg-csv PATH] [--candidate-csv PATH] [--simulate]");
+    println!("  xenolink entangled-litmus [--trials-csv PATH] [--simulate]");
+    println!("  xenolink unitary-veto [--signal-csv PATH] [--catalog-csv PATH] [--simulate]");
+    println!("  xenolink quarantine-test [--payload-file PATH] [--simulate]");
+    println!("  xenolink neuro-loop [--obs-csv PATH] [--simulate]");
 }
 
 fn get_flag_value(args: &[String], flag: &str) -> Option<String> {
@@ -246,13 +271,36 @@ fn run_seti_scan(args: &[String]) {
             "[SETI-SCAN LIVE IQ FILE] Target: {} | File: {} | {:.6} MHz | Min SNR: {:.1}",
             target, iq_path, freq_mhz, min_snr
         );
-        let (hits, stamp) = hardware::parse_iq_cu8_file(
+        let (mut hits, stamp) = hardware::parse_iq_cu8_file(
             Path::new(&iq_path),
             freq_mhz,
             f64::from(sample_rate_hz),
             min_snr,
         )
         .unwrap_or_else(|e| fail_exit(e));
+        let mut rfi_catalog: Vec<NarrowbandHit> = Vec::new();
+        if let Some(off_path) = get_flag_value(args, "--off-source-iq") {
+            let (off_hits, off_stamp) = hardware::parse_iq_cu8_file(
+                Path::new(&off_path),
+                freq_mhz,
+                f64::from(sample_rate_hz),
+                min_snr,
+            )
+            .unwrap_or_else(|e| fail_exit(e));
+            let tol_mhz = (stamp.channel_bw_hz.max(off_stamp.channel_bw_hz) * 2.0) / 1e6;
+            for hit in &mut hits {
+                if off_hits.iter().any(|o| (o.freq_mhz - hit.freq_mhz).abs() <= tol_mhz) {
+                    hit.seen_in_off_source = true;
+                }
+            }
+            println!(
+                "  Off-source RFI veto file: {} ({} peaks, tol={:.6} MHz)",
+                off_path,
+                off_hits.len(),
+                tol_mhz
+            );
+            rfi_catalog = off_hits;
+        }
         println!(
             "  Loaded {} IQ samples (bin BW={:.1} Hz) -> {} peak(s)",
             stamp.sample_count,
@@ -260,10 +308,10 @@ fn run_seti_scan(args: &[String]) {
             hits.len()
         );
         for hit in hits.iter().take(10) {
-            let v = Blc1VerificationFilter::verify(hit, &hits, min_snr);
+            let v = Blc1VerificationFilter::verify(hit, &rfi_catalog, min_snr);
             println!(
-                "  {} {:.6} MHz | SNR={:.2} | drift={:+.3} Hz/s -> {:?}",
-                hit.id, hit.freq_mhz, hit.snr, hit.drift_hz_per_s, v
+                "  {} {:.6} MHz | SNR={:.2} | drift={:+.3} Hz/s | off_src={} -> {:?}",
+                hit.id, hit.freq_mhz, hit.snr, hit.drift_hz_per_s, hit.seen_in_off_source, v
             );
         }
         return;
@@ -291,6 +339,9 @@ fn run_seti_scan(args: &[String]) {
         return;
     }
 
+    if !has_flag(args, "--simulate") {
+        fail_exit("No live input supplied. Pass --rtl-tcp, --iq-file, --hits-csv, or --simulate for the offline benchmark.".into());
+    }
     println!("[SETI-SCAN SIMULATION] Target: {} | Min SNR: {:.1}", target, min_snr);
 
     if inject_test {
@@ -380,6 +431,7 @@ fn run_field_watch(args: &[String]) {
         .and_then(|v| v.parse().ok())
         .unwrap_or(0.0);
 
+    let had_adsb = get_flag_value(args, "--adsb-addr").is_some();
     if let Some(addr) = get_flag_value(args, "--adsb-addr") {
         let aircraft_count = hardware::fetch_dump1090_adsb(&addr).unwrap_or_else(|e| fail_exit(e));
         println!(
@@ -418,6 +470,17 @@ fn run_field_watch(args: &[String]) {
             tier, sigma, flags
         );
         return;
+    }
+
+    if had_adsb && !has_flag(args, "--simulate") {
+        println!(
+            "  ADS-B check complete (match={}). Pass --telemetry-csv to fuse sensor records or --simulate for the offline benchmark.",
+            adsb_match
+        );
+        return;
+    }
+    if !has_flag(args, "--simulate") {
+        fail_exit("No live input supplied. Pass --telemetry-csv, --adsb-addr, or --simulate for the offline benchmark.".into());
     }
 
     println!(
@@ -607,6 +670,9 @@ fn run_sandbox_test(args: &[String]) {
         return;
     }
 
+    if !has_flag(args, "--simulate") {
+        fail_exit("No payload supplied. Pass --bits, --bits-file, --optical-tcp, or --simulate for the offline benchmark.".into());
+    }
     println!("[SANDBOX-TEST SIMULATION] RosettaCompiler + DarkForestGate + AegisVm");
 
     let glyph = ["..#..", ".###.", "#.#.#", "#####", "..#..", ".#.#.", "#...#"];
@@ -689,6 +755,9 @@ fn run_null_manifold(args: &[String]) {
         return;
     }
 
+    if !has_flag(args, "--simulate") {
+        fail_exit("No CSV supplied. Pass --bg-csv and --candidate-csv, or --simulate for the offline benchmark.".into());
+    }
     println!("[CONJECTURE 1 SIMULATION: UNIVERSAL NULL MANIFOLD (Cross-Domain β-VAE)]");
     let mut rng = SplitMix64::new(2026);
     let bg_patches: Vec<Vec<f64>> = (0..80)
@@ -749,6 +818,9 @@ fn run_entangled_litmus(args: &[String]) {
         return;
     }
 
+    if !has_flag(args, "--simulate") {
+        fail_exit("No trials CSV supplied. Pass --trials-csv, or --simulate for the offline benchmark.".into());
+    }
     println!("[CONJECTURE 2 SIMULATION: ENTANGLED-WITNESS qRNG LITMUS TEST (PAP vs. DAT)]");
     let base_chsh = compute_chsh_witness(&simulate_bell_trials(4000, 0.98, 10));
     let active_chsh = compute_chsh_witness(&simulate_bell_trials(4000, 0.98, 11));
@@ -817,6 +889,9 @@ fn run_unitary_veto(args: &[String]) {
         return;
     }
 
+    if !has_flag(args, "--simulate") {
+        fail_exit("No CSV supplied. Pass --signal-csv / --catalog-csv, or --simulate for the offline benchmark.".into());
+    }
     println!("[CONJECTURE 3 SIMULATION: RESOLUTION-INDUCED TARGET MIMICRY (Unitary + Orthogonal Veto)]");
     let mut rng = SplitMix64::new(314);
     let frames: Vec<Vec<f64>> = (0..12)
@@ -877,6 +952,9 @@ fn run_quarantine_test(args: &[String]) {
         return;
     }
 
+    if !has_flag(args, "--simulate") {
+        fail_exit("No payload file supplied. Pass --payload-file, or --simulate for the offline benchmark.".into());
+    }
     println!("[CONJECTURE 4 SIMULATION: ZERO-SEMANTICS STRUCTURAL QUARANTINE]");
     let phrase = b"PRIME-2-3-5-7-11::ROSETTA-SEMANTIC-PAYLOAD::";
     let bytes: Vec<u8> = phrase.iter().copied().cycle().take(256).collect();
@@ -950,6 +1028,9 @@ fn run_neuro_loop(args: &[String]) {
         return;
     }
 
+    if !has_flag(args, "--simulate") {
+        fail_exit("No observations CSV supplied. Pass --obs-csv, or --simulate for the offline benchmark.".into());
+    }
     println!("[CONJECTURE 5 SIMULATION: CLOSED-LOOP SHAM-BLINDED NEURO-TELEMETRY]");
     let mut session = ShamBlindedSession::register("HICE-SHAM-2026", 8, 909).unwrap();
     println!(

@@ -113,56 +113,67 @@ BLUE = "#5eb8ff"
 GOLD = "#ffb84d"
 MINT = "#4cf0a8"
 RED = "#ff5252"
-FONT = "Segoe UI"
-MONO = "Consolas"
+FONT = "Segoe UI" if sys.platform == "win32" else "DejaVu Sans"
+MONO = "Consolas" if sys.platform == "win32" else "DejaVu Sans Mono"
+
+
+def open_path(path):
+    """Open a local folder or image using the platform default handler."""
+    target = str(path)
+    if sys.platform == "win32":
+        os.startfile(target)
+    elif sys.platform == "darwin":
+        sp.Popen(["open", target])
+    else:
+        sp.Popen(["xdg-open", target])
 
 FEEDS = ("primary", "secondary", "SDO", "kp", "proton", "mag")
 SOLAR_CORE_FEEDS = ("primary", "secondary", "SDO")
 
 TOOLS = {
     "voyager": (
-        "Voyager 1",
-        "Replay Berkeley’s archived spacecraft signal (SHA-256 verified HDF5). Choose a local file or download 50.5 MB from Berkeley SETI.",
+        "Filterbank HDF5",
+        "Analyze any Blimpy/TurboSETI .h5 waterfall file for narrowband Doppler drift, or run the SHA-256 verified Berkeley Voyager 1 calibration fixture.",
     ),
     "seti-scan": (
         "SETI scan",
-        "Real narrowband search via RTL-TCP SDR, cu8 I/Q file, or hits CSV — or synthetic simulation when no live input is supplied.",
+        "Real narrowband search via RTL-TCP SDR, cu8 I/Q file (optional off-source I/Q RFI veto), or hits CSV — or explicit --simulate benchmark.",
     ),
     "field-watch": (
         "Field watch",
-        "Real ADS-B dump1090 check and multi-sensor CSV telemetry fusion — or synthetic simulation when no live input is supplied.",
+        "Real ADS-B dump1090 check and multi-sensor CSV telemetry fusion — or explicit --simulate benchmark.",
     ),
     "entropy-epoch": (
         "Entropy trials",
-        "Run paired entropy trials using live OS CSPRNG (BCryptGenRandom), CPU timing jitter, hardware device file, or PRNG simulation.",
+        "Run paired entropy trials using live OS CSPRNG (BCryptGenRandom / /dev/urandom), CPU timing jitter, hardware device file, or PRNG simulation.",
     ),
     "sandbox-test": (
         "Sandbox",
-        "Execute custom SKI payload bits or optional optical TCP link, or run the built-in VM limit & approval-gate simulation.",
+        "Execute custom SKI payload bits or optional optical TCP link, or run the built-in logical limit & approval-gate benchmark (--simulate).",
     ),
     "null-manifold": (
         "Null manifold",
-        "Train the β-VAE null manifold on real background/candidate CSV matrices, or run the synthetic hopping-drift benchmark.",
+        "Train the β-VAE null manifold on real background/candidate CSV matrices, or run the synthetic hopping-drift benchmark (--simulate).",
     ),
     "entangled-litmus": (
         "Bell witness",
-        "Compute Bell-CHSH S witness from a real trials CSV, or run the synthetic PAP vs. DAT litmus demonstration.",
+        "Compute Bell-CHSH S witness from a real trials CSV, or run the synthetic PAP vs. DAT litmus benchmark (--simulate).",
     ),
     "unitary-veto": (
         "Resolution veto",
-        "Run unitary phase-preserving denoising and catalog cross-match on real CSVs, or run the synthetic WISE/VLASS demo.",
+        "Run unitary phase-preserving denoising and catalog cross-match on real CSVs, or run the synthetic WISE/VLASS benchmark (--simulate).",
     ),
     "quarantine-test": (
         "Quarantine",
-        "Screen a real payload file with zero-semantics metrics (H, LZ77, Zipf, periodicity), or run the example payload.",
+        "Screen a real payload file with zero-semantics metrics (H, LZ77, Zipf, periodicity), or run the example payload (--simulate).",
     ),
     "neuro-loop": (
         "Neuro loop",
-        "Evaluate blinded observation telemetry CSV, or run the synthetic sham-blinded demonstration.",
+        "Evaluate blinded observation telemetry CSV, or run the synthetic sham-blinded benchmark (--simulate).",
     ),
     "demo": (
         "Sim suite",
-        "Run all 9 built-in verification simulations. All detections and numbers in this suite are synthetic (never trigger live alarms).",
+        "Run all 9 offline verification benchmarks. All detections and numbers in this suite are synthetic (never trigger live alarms).",
     ),
 }
 
@@ -217,37 +228,44 @@ CONTINENTS = [
     ],
 ]
 
+# Live endpoints actually polled by XenoLink vs. passive reference observatories (no fake links).
+LIVE_STATION_CODES = {"SWPC", "SDO"}
 STATIONS = [
-    ("GBT", "Green Bank", 38.43, -79.84, CYAN),
-    ("SWPC", "NOAA Boulder", 40.01, -105.27, GOLD),
-    ("SDO", "NASA GSFC", 38.99, -76.85, GOLD),
-    ("DSN-G", "Goldstone", 35.43, -116.89, MINT),
-    ("DSN-M", "Madrid", 40.43, -4.25, MINT),
-    ("DSN-C", "Canberra", -35.40, 148.98, MINT),
-    ("PKES", "Parkes", -33.00, 148.26, CYAN),
-    ("JODRL", "Jodrell Bank", 53.24, -2.31, CYAN),
-    ("ALMA", "Atacama", -23.02, -67.75, BLUE),
-    ("AREC", "Arecibo Mem.", 18.34, -66.75, RED),
+    ("SWPC", "NOAA Boulder (Live)", 40.01, -105.27, GOLD),
+    ("SDO", "NASA GSFC (Live)", 38.99, -76.85, GOLD),
+    ("GBT", "Green Bank (Ref)", 38.43, -79.84, DIM),
+    ("DSN-G", "Goldstone (Ref)", 35.43, -116.89, DIM),
+    ("DSN-M", "Madrid (Ref)", 40.43, -4.25, DIM),
+    ("DSN-C", "Canberra (Ref)", -35.40, 148.98, DIM),
+    ("PKES", "Parkes (Ref)", -33.00, 148.26, DIM),
+    ("JODRL", "Jodrell Bank (Ref)", 53.24, -2.31, DIM),
+    ("ALMA", "Atacama (Ref)", -23.02, -67.75, DIM),
 ]
 
+# Only connect genuinely polled space-weather endpoints when the live monitor is running.
 TOOL_LINKS = {
-    "demo": [("GBT", "SWPC"), ("GBT", "PKES"), ("DSN-G", "DSN-M"), ("DSN-M", "DSN-C"), ("SDO", "ALMA"), ("JODRL", "GBT")],
-    "live": [("SWPC", "SDO"), ("SDO", "GBT"), ("SWPC", "JODRL")],
-    "seti-scan": [("GBT", "PKES"), ("GBT", "JODRL"), ("PKES", "AREC")],
-    "field-watch": [("SWPC", "ALMA"), ("ALMA", "DSN-G"), ("DSN-G", "SWPC")],
-    "voyager": [("DSN-G", "DSN-M"), ("DSN-M", "DSN-C"), ("DSN-C", "DSN-G")],
-    "entropy-epoch": [("JODRL", "DSN-M"), ("SWPC", "SDO")],
-    "sandbox-test": [("SWPC", "SDO"), ("SDO", "GBT")],
-    "null-manifold": [("GBT", "ALMA"), ("PKES", "DSN-C")],
-    "entangled-litmus": [("JODRL", "SWPC"), ("DSN-G", "PKES")],
-    "unitary-veto": [("ALMA", "PKES"), ("JODRL", "AREC")],
-    "quarantine-test": [("AREC", "SDO"), ("SWPC", "DSN-M")],
-    "neuro-loop": [("SDO", "JODRL"), ("DSN-M", "ALMA")],
+    "live": [("SWPC", "SDO")],
+}
+
+TOOL_HELP = {
+    "geoscape": "Status globe & live telemetry overview.\n\nShows active NOAA/NASA space-weather endpoints (SWPC, SDO), recent run status, and passive observatory reference pins.",
+    "live": "Live 6-feed NOAA/NASA poller.\n\nLogs GOES X-rays, SDO 171 A imagery, Kp index, proton flux, and DSCOVR magnetometer data to local JSONL with SHA-256 deduplication.",
+    "voyager": "HDF5 filterbank & calibration analyzer.\n\nDecodes any Blimpy/TurboSETI .h5 waterfall file to measure narrowband Doppler drift, or downloads the SHA-256 verified Voyager 1 calibration fixture (-0.37411 Hz/s).",
+    "seti-scan": "Narrowband RF candidate & RFI filter.\n\nConnects to an rtl_tcp SDR, reads raw cu8 I/Q files (with optional off-source I/Q RFI veto), or ingests hit CSVs to detect drifting peaks via radix-2 FFT and veto local interference.",
+    "field-watch": "Multi-sensor anomaly & aircraft veto.\n\nQueries a local dump1090 ADS-B receiver and fuses CSV sensor telemetry to rule out passing aircraft or environmental spikes (CO) before flagging events.",
+    "entropy-epoch": "Live randomness & bias testing.\n\nSamples OS CSPRNG (BCryptGenRandom / /dev/urandom), CPU timing jitter, or a hardware RNG device file to test for statistical bias across paired trials.",
+    "sandbox-test": "Payload & optical link harness.\n\nRuns deterministic SKI combinator payloads or tests a raw TCP optical stream under strict step/memory limits (logical test harness, not an OS sandbox).",
+    "null-manifold": "Spectral background anomaly scorer.\n\nTrains a lightweight beta-VAE on baseline CSV matrices to flag signals whose reconstruction error exceeds calibrated background noise.",
+    "entangled-litmus": "Correlation & CHSH inequality checker.\n\nComputes the Bell-CHSH S statistic from a trials CSV to test whether paired measurement records violate classical correlation bounds.",
+    "unitary-veto": "Blended-source & phase-preserving denoiser.\n\nApplies unitary denoising and cross-matches high-resolution catalog CSVs to reject false anomalies caused by overlapping background sources.",
+    "quarantine-test": "Zero-semantics file complexity screen.\n\nMeasures Shannon entropy, LZ77 compressibility, Zipf slope, and periodicity on any local file without executing or parsing its contents.",
+    "neuro-loop": "Blinded protocol evaluator.\n\nScores sham-blinded observation telemetry CSVs to test whether active epochs separate statistically from control epochs.",
+    "demo": "Offline regression self-test.\n\nRuns all 9 synthetic benchmarks to verify the math pipeline end-to-end without hardware. Outputs are synthetic and never represent live detections.",
 }
 
 # Clearly separated REAL/LIVE vs LAB/SIM quick actions
 QUICK_ACTIONS = [
-    ("voyager", "✦ VOYAGER 1 (REAL)", True),
+    ("voyager", "✦ FILTERBANK / VOYAGER", True),
     ("entropy-os", "⚡ OS ENTROPY (LIVE)", False),
     ("entropy-jitter", "◈ CPU JITTER (LIVE)", False),
     ("open-live", "◉ SOLAR & SPACE VIEW", False),
@@ -528,17 +546,89 @@ def _great_circle(lat1, lon1, lat2, lon2, steps=22):
     return pts
 
 
+class HelpBadge(tk.Canvas):
+    """Compact (?) circle displaying a dark hover tooltip explaining purpose & goal."""
+
+    def __init__(self, parent, text, bg=PANEL):
+        super().__init__(
+            parent,
+            width=16,
+            height=16,
+            bg=bg,
+            highlightthickness=0,
+            cursor="question_arrow",
+        )
+        self.text = text
+        self.tip = None
+        self.ring = self.create_oval(1, 1, 15, 15, outline=CYAN, width=1.2)
+        self.glyph = self.create_text(8, 8, text="?", fill=CYAN, font=(MONO, 8, "bold"))
+        self.bind("<Enter>", self._show)
+        self.bind("<Leave>", self._hide)
+        self.bind("<ButtonPress>", self._hide)
+        self.bind("<Destroy>", self._hide)
+
+    def _show(self, _evt=None):
+        self.itemconfigure(self.ring, outline=GOLD)
+        self.itemconfigure(self.glyph, fill=GOLD)
+        if self.tip or not self.text:
+            return
+        tw = tk.Toplevel(self)
+        tw.wm_overrideredirect(True)
+        try:
+            tw.wm_attributes("-topmost", True)
+        except tk.TclError:
+            pass
+        frame = tk.Frame(tw, bg=LINE_HI, padx=1, pady=1)
+        frame.pack()
+        tk.Label(
+            frame,
+            text=self.text,
+            justify="left",
+            wraplength=290,
+            bg="#0b1118",
+            fg=INK,
+            bd=0,
+            padx=9,
+            pady=7,
+            font=(FONT, 8),
+        ).pack()
+        tw.update_idletasks()
+        tip_w, tip_h = tw.winfo_reqwidth(), tw.winfo_reqheight()
+        scr_w, scr_h = self.winfo_screenwidth(), self.winfo_screenheight()
+        x = self.winfo_rootx() + 20
+        y = self.winfo_rooty() - 4
+        if x + tip_w > scr_w - 8:
+            x = max(8, self.winfo_rootx() - tip_w - 6)
+        if y + tip_h > scr_h - 8:
+            y = max(8, scr_h - tip_h - 8)
+        tw.wm_geometry(f"+{x}+{y}")
+        self.tip = tw
+
+    def _hide(self, _evt=None):
+        try:
+            self.itemconfigure(self.ring, outline=CYAN)
+            self.itemconfigure(self.glyph, fill=CYAN)
+        except tk.TclError:
+            pass
+        if self.tip:
+            try:
+                self.tip.destroy()
+            except tk.TclError:
+                pass
+            self.tip = None
+
+
 class App:
     def __init__(self, root, exe):
         self.root, self.exe = root, str(exe)
         root.title("XenoLink  //  Geoscape Observatory")
+        ico = brand("xenolink.ico").convert("RGBA")
         self.icons = [
-            ImageTk.PhotoImage(
-                brand("mark.png").resize((n, n), Image.Resampling.LANCZOS)
-            )
+            ImageTk.PhotoImage(ico.resize((n, n), Image.Resampling.LANCZOS))
             for n in (32, 16, 20, 24, 40, 48, 64, 96, 128, 256)
         ]
         root.iconphoto(True, *self.icons)
+        root.bind("<Escape>", lambda _e: self.dismiss_anomaly() if self.anomaly_popup else None)
         self.word = ImageTk.PhotoImage(
             brand("wordmark.png").resize((125, 34), Image.Resampling.LANCZOS)
         )
@@ -551,7 +641,7 @@ class App:
         HOME.mkdir(exist_ok=True, parents=True)
 
         self.folder = self.sig = self.worker = self.monitor = self.photo_key = None
-        self.rows, self.workers, self.nav, self.results = [], [], {}, {}
+        self.rows, self.workers, self.nav, self.help_badges, self.results = [], [], {}, {}, {}
         self.events = queue.Queue()
         self.stream_events = queue.Queue()
         self.busy = None
@@ -571,7 +661,7 @@ class App:
         self.drag_origin = None
         self.phase = 0.0
         self.sweep_angle = 0.0
-        self.active_links = list(TOOL_LINKS["live"])
+        self.active_links = []
         self.blips = []
         self.intel = {
             "XRAY": ("NO DATA", DIM),
@@ -648,9 +738,15 @@ class App:
                 if key == "geoscape"
                 else ("Solar monitor" if key == "live" else TOOLS[key][0])
             )
-            b = button(rail, title, lambda k=key: self.show(k))
-            b.config(anchor="w", padx=14, pady=4, highlightthickness=0)
-            b.pack(fill="x", padx=4, pady=1)
+            nav_row = box(rail, PANEL)
+            nav_row.pack(fill="x", padx=4, pady=1)
+            b = button(nav_row, title, lambda k=key: self.show(k))
+            b.config(anchor="w", padx=12, pady=4, highlightthickness=0)
+            b.pack(side="left", fill="x", expand=True)
+            if key in TOOL_HELP:
+                badge = HelpBadge(nav_row, TOOL_HELP[key], bg=PANEL)
+                badge.pack(side="right", padx=(2, 6))
+                self.help_badges[key] = badge
             self.nav[key] = b
 
         self.pulse = label(rail, "● STANDBY", 8, CYAN, True, mono=True)
@@ -960,7 +1056,7 @@ class App:
         self.start()
         self.add_blip(40.01, -105.27, "NOAA-SWPC", GOLD)
         self.add_blip(38.99, -76.85, "SDO-AIA", GOLD)
-        self.active_links = list(TOOL_LINKS["live"])
+        self.active_links = []
         self._set_intel("WATCH", "STARTING", GOLD)
         append_line(
             self.geo_area,
@@ -1050,9 +1146,19 @@ class App:
                 self.viz_tool_data = {"kind": "bars", "title": "NULL MANIFOLD [SIM] LOSS", "items": vals, "thresh": th, "max": max(th * 2.0, max(v for _, v in vals) * 1.15)}
                 return
         if key == "voyager":
+            m_src = re.search(r"Filterbank\s+(\S+)", text)
             m_dr = re.search(r"drift[^0-9+-]*([+-]?[\d.]+)\s*Hz/s", text, re.I)
+            m_res = re.search(r"max residual\s*([\d.]+)\s*Hz", text, re.I)
             if m_dr:
-                self.viz_tool_data = {"kind": "note", "title": f"VOYAGER 1 ARCHIVE DRIFT: {m_dr.group(1)} Hz/s"}
+                src = m_src.group(1) if m_src else "FILTERBANK"
+                detail = f"DRIFT {m_dr.group(1)} Hz/s"
+                if m_res:
+                    detail += f"   •   MAX RESIDUAL {m_res.group(1)} Hz"
+                self.viz_tool_data = {
+                    "kind": "note",
+                    "title": f"{src.upper()} FILTERBANK DRIFT",
+                    "detail": detail,
+                }
 
     def _parse_telemetry_line(self, line, is_live=False):
         u = line.upper()
@@ -1098,7 +1204,7 @@ class App:
         self.viz_tool_data = None
         if is_live:
             self.seen_anomalies = {k for k in self.seen_anomalies if str(k).startswith("SOLAR:")}
-        self.active_links = list(TOOL_LINKS.get(key, TOOL_LINKS["demo"]))
+        self.active_links = list(TOOL_LINKS.get(key, []))
         op_name = (label_override or TOOLS[key][0]).upper()
         self._set_quick_busy(True, op_name)
 
@@ -1106,6 +1212,8 @@ class App:
         append_line(self.geo_area, f"\n=== [{clock(time.time())} UTC] LAUNCHING {op_name} [{tag}] ===\n")
 
         args = [self.exe, key, *extra_args]
+        if not is_live and key not in ("voyager", "demo", "entropy-epoch") and "--simulate" not in args:
+            args.append("--simulate")
 
         def stream_exec():
             lines = []
@@ -1231,41 +1339,49 @@ class App:
         c.create_line(cx, cy, cx + math.cos(ang) * r, cy + math.sin(ang) * r, fill=glow_col, width=1, dash=(3, 3))
 
         station_map = {s[0]: s for s in STATIONS}
-        arc_color = GOLD if self.busy else (MINT if self.workers else CYAN)
-        for idx, (a_code, b_code) in enumerate(self.active_links):
-            sa, sb = station_map.get(a_code), station_map.get(b_code)
-            if not sa or not sb:
-                continue
-            pts = _great_circle(sa[2], sa[3], sb[2], sb[3], steps=18)
-            seg = []
-            vis_pts = []
-            for lat_p, lon_p in pts:
-                alt = 1.0 + 0.06 * math.sin(math.pi * (len(vis_pts) / max(1, len(pts) - 1)))
-                x, y, z = _project(lat_p, lon_p, self.lat, self.lon, r * alt, cx, cy)
-                vis_pts.append((x, y, z))
-                if z >= 0:
-                    seg.extend((x, y))
-                else:
-                    if len(seg) >= 4:
-                        c.create_line(*seg, fill=arc_color, width=1.2, dash=(4, 3))
-                    seg = []
-            if len(seg) >= 4:
-                c.create_line(*seg, fill=arc_color, width=1.2, dash=(4, 3))
-            if vis_pts:
-                t_idx = int((self.phase * (5.0 if self.busy else 2.2) + idx * 4) % len(vis_pts))
-                px, py, pz = vis_pts[t_idx]
-                if pz >= 0:
-                    c.create_oval(px - 3, py - 3, px + 3, py + 3, fill=arc_color, outline="")
+        live_active = bool(self.workers or self.monitor)
+        if live_active:
+            arc_color = MINT
+            for a_code, b_code in TOOL_LINKS["live"]:
+                sa, sb = station_map.get(a_code), station_map.get(b_code)
+                if not sa or not sb:
+                    continue
+                pts = _great_circle(sa[2], sa[3], sb[2], sb[3], steps=18)
+                seg = []
+                for idx_p, (lat_p, lon_p) in enumerate(pts):
+                    alt = 1.0 + 0.04 * math.sin(math.pi * (idx_p / max(1, len(pts) - 1)))
+                    x, y, z = _project(lat_p, lon_p, self.lat, self.lon, r * alt, cx, cy)
+                    if z >= 0:
+                        seg.extend((x, y))
+                    else:
+                        if len(seg) >= 4:
+                            c.create_line(*seg, fill=arc_color, width=1.2, dash=(4, 3))
+                        seg = []
+                if len(seg) >= 4:
+                    c.create_line(*seg, fill=arc_color, width=1.2, dash=(4, 3))
 
         for code, _name, slat, slon, scol in STATIONS:
             x, y, z = _project(slat, slon, self.lat, self.lon, r, cx, cy)
             if z < 0.05:
                 continue
-            pulse = 1.0 + 0.35 * math.sin(self.phase * 2.5 + slat)
-            rr = 3.2 * pulse
-            c.create_oval(x - rr, y - rr, x + rr, y + rr, outline=scol, width=1)
-            c.create_oval(x - 2, y - 2, x + 2, y + 2, fill=scol, outline="")
-            c.create_text(x + 7, y - 6, text=code, fill=INK, font=(MONO, 7, "bold"), anchor="w")
+            is_live_ep = code in LIVE_STATION_CODES
+            if is_live_ep:
+                ep_col = MINT if live_active else GOLD
+                rr = 4.2 if live_active else 3.2
+                c.create_oval(x - rr, y - rr, x + rr, y + rr, outline=ep_col, width=1.2)
+                c.create_oval(x - 2, y - 2, x + 2, y + 2, fill=ep_col, outline="")
+                c.create_text(x + 7, y - 6, text=code, fill=INK, font=(MONO, 7, "bold"), anchor="w")
+            else:
+                c.create_oval(x - 1.8, y - 1.8, x + 1.8, y + 1.8, fill=scol, outline="")
+                c.create_text(x + 6, y - 5, text=code, fill=DIM, font=(MONO, 7), anchor="w")
+
+        # Honest endpoint legend
+        lx, ly = 16, h - 14
+        ep_dot = MINT if live_active else GOLD
+        c.create_oval(lx, ly - 3, lx + 6, ly + 3, fill=ep_dot, outline="")
+        c.create_text(lx + 11, ly, text="LIVE ENDPOINT", fill=INK, font=(MONO, 7), anchor="w")
+        c.create_oval(lx + 102, ly - 2, lx + 106, ly + 2, fill=DIM, outline="")
+        c.create_text(lx + 111, ly, text="REF PIN", fill=DIM, font=(MONO, 7), anchor="w")
 
         now = time.time()
         self.blips = [b for b in self.blips if now - b["born"] < 14.0]
@@ -1362,6 +1478,23 @@ class App:
                 c.create_rectangle(x0, y0, x1, bot_y, fill=col, outline="")
                 c.create_text((x0 + x1) / 2, bot_y + 9, text=str(name)[:7], fill=DIM, font=(MONO, 7))
                 c.create_text((x0 + x1) / 2, max(8, y0 - 6), text=f"{val:.2f}", fill=INK, font=(MONO, 7))
+            return
+
+        # Mode 1b: Measured scalar summary card (e.g. Filterbank HDF5 / Voyager drift)
+        if self.viz_tool_data and self.viz_tool_data["kind"] == "note":
+            td = self.viz_tool_data
+            self.viz_title.config(text=td["title"], fg=CYAN)
+            self.viz_state.config(text="MEASURED OUTPUT", fg=MINT)
+            mid = h / 2.0
+            c.create_line(14, mid - 18, w - 14, mid - 18, fill=LINE)
+            c.create_line(14, mid + 18, w - 14, mid + 18, fill=LINE)
+            c.create_text(
+                w / 2.0,
+                mid,
+                text=td.get("detail", td["title"]),
+                fill=MINT,
+                font=(MONO, 10, "bold"),
+            )
             return
 
         # Mode 2: Real Live Space-Weather Telemetry (GOES X-ray sparkline + 4 real meters)
@@ -1494,7 +1627,7 @@ class App:
         self.start_button.pack(side="left")
         self.stop_button = button(controls, "Stop run", self.stop)
         self.stop_button.pack(side="left", padx=7)
-        button(controls, "Open folder", lambda: os.startfile(self.folder or HOME)).pack(
+        button(controls, "Open folder", lambda: open_path(self.folder or HOME)).pack(
             side="right"
         )
         button(controls, "View log", self.log).pack(side="right", padx=7)
@@ -1747,7 +1880,7 @@ class App:
 
     def open_image(self):
         if getattr(self, "picture", None) and self.picture.exists():
-            os.startfile(self.picture)
+            open_path(self.picture)
 
     def chart(self):
         c = self.graph
@@ -2026,16 +2159,27 @@ class App:
         self.archive = tk.StringVar()
         if key == "voyager":
             def browse():
-                self.archive.set(filedialog.askopenfilename(filetypes=[("Voyager HDF5", "*.h5")]))
+                self.archive.set(filedialog.askopenfilename(filetypes=[("Filterbank HDF5", "*.h5"), ("All files", "*.*")]))
 
             button(form, "Choose HDF5", browse).pack(side="left")
-            button(form, "Use download", lambda: self.archive.set("")).pack(side="left", padx=8)
-            label(self.tools, textvariable=self.archive, wraplength=640, mono=True, color=MINT, size=8).pack(anchor="w")
+            button(form, "Use Voyager 1 calibration", lambda: self.archive.set("")).pack(side="left", padx=8)
+            archive_lbl = label(self.tools, "Default: download SHA-256 verified Voyager 1 calibration fixture (50.5 MB)", wraplength=640, mono=True, color=DIM, size=8)
+            archive_lbl.pack(anchor="w")
+
+            def _upd_archive(*_a):
+                val = self.archive.get().strip()
+                if val:
+                    archive_lbl.config(text=val, fg=MINT)
+                else:
+                    archive_lbl.config(text="Default: download SHA-256 verified Voyager 1 calibration fixture (50.5 MB)", fg=DIM)
+
+            self.archive.trace_add("write", _upd_archive)
         if key == "seti-scan":
             field(form, "Target", "PROXCEN")
             field(form, "Min SNR", "8", width=7)
             field(form, "Freq MHz", "1420.405751", width=12)
             file_picker(live_row, "IQ / Hits CSV", [("IQ / Hits CSV", "*.cu8 *.iq *.bin *.csv"), ("All files", "*.*")])
+            file_picker(live_row, "Off-source IQ", [("IQ file", "*.cu8 *.iq *.bin"), ("All files", "*.*")])
             field(live_row, "RTL-TCP", "", width=16)
         if key == "field-watch":
             field(form, "CO (ppm)", "0", width=8)
@@ -2140,6 +2284,10 @@ class App:
                     flag = "--hits-csv" if iq_or_csv.lower().endswith(".csv") else "--iq-file"
                     args += [flag, iq_or_csv]
                     is_live = True
+                off_iq = fvals.get("Off-source IQ", "")
+                if off_iq:
+                    args += ["--off-source-iq", off_iq]
+                    is_live = True
             else:
                 if values.get("dump1090"):
                     args += ["--adsb-addr", values["dump1090"]]
@@ -2175,6 +2323,8 @@ class App:
             args += ["--obs-csv", fvals["Observations CSV"]]
             is_live = True
 
+        if not is_live and key not in ("voyager", "demo", "entropy-epoch"):
+            args.append("--simulate")
         self._next_is_live = is_live
         return args
 
@@ -2189,7 +2339,7 @@ class App:
         self.active_is_live = getattr(self, "_next_is_live", False)
         self.active_op = key
         self.active_op_start = time.time()
-        self.active_links = list(TOOL_LINKS.get(key, TOOL_LINKS["demo"]))
+        self.active_links = list(TOOL_LINKS.get(key, []))
         self.run_button.config(state="disabled")
         self._set_quick_busy(True, TOOLS[key][0].upper())
         self.results[key] = "Running " + TOOLS[key][0] + "…"
