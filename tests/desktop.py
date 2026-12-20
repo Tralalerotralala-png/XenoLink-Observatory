@@ -1,0 +1,87 @@
+"""Desktop smoke test. Uses a private observation directory, never stops an existing worker."""
+
+import os
+import sys
+import tempfile
+import time
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+import gui  # noqa: E402
+
+exe = ROOT / "target/release/xenolink.exe"
+root = gui.tk.Tk()
+root.withdraw()
+
+
+def wait_for(predicate, seconds=45):
+    end = time.monotonic() + seconds
+    while not predicate():
+        if time.monotonic() > end:
+            raise TimeoutError("Desktop test timed out")
+        root.update()
+        time.sleep(0.05)
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    gui.HOME = Path(tmp) / "Documents/XenoLink"
+    app = gui.App(root, exe)
+    assert not app.rows
+    for key in gui.TOOLS:
+        app.nav[key].invoke()
+        if key == "voyager":
+            archive = ROOT / "target/voyager.h5"
+            if not archive.exists():
+                print("Skipped Voyager replay (no cached HDF5)")
+                continue
+            app.archive.set(str(archive))
+        if key == "seti-scan":
+            field = app.fields["Min SNR"]
+            field.delete(0, "end")
+            field.insert(0, "999")
+        if key == "field-watch":
+            app.option.set(True)
+        app.run_button.invoke()
+        wait_for(lambda: not app.events.empty() or app.busy is None)
+        if app.busy:
+            wait_for(lambda: app.busy is None)
+        result = app.results[key]
+        assert result.startswith("Completed"), result
+        if key == "seti-scan":
+            assert "No eligible candidate" in result
+        if key == "field-watch":
+            assert "BackgroundOrVetoed" in result
+        print(key, "OK", flush=True)
+    app.nav["live"].invoke()
+    if "--network" in sys.argv:
+        discover = gui.active
+
+        def owned():
+            return [
+                w for w in discover() if app.monitor and w[0].ppid() == app.monitor.pid
+            ]
+
+        with (
+            patch.dict(os.environ, {"USERPROFILE": tmp}),
+            patch.object(gui, "active", owned),
+        ):
+            app.minutes.set("2")
+            app.start_button.config(state="normal")
+            app.start_button.invoke()
+            monitor = app.monitor
+            wait_for(lambda: app.worker and len(app.rows) >= 3)
+            assert app.worker[0].ppid() == monitor.pid and app.folder.parent == gui.HOME
+            print(
+                "test worker",
+                app.worker[0].pid,
+                [r["status"] for r in app.rows],
+                flush=True,
+            )
+            with patch.object(gui.messagebox, "askyesno", return_value=True):
+                app.stop_button.invoke()
+            wait_for(lambda: monitor.poll() is not None)
+            assert monitor.returncode == 0 and (app.folder / "stop.request").exists()
+            print("Controlled stop OK")
+    root.destroy()

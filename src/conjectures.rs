@@ -1,0 +1,1045 @@
+//! Five Cross-Domain Experimental Protocols (XenoLink v0.3)
+
+use crate::aegis_sandbox::{CustodianShare, DarkForestGate, GateError};
+use crate::protocol_v2::{Iaa2026CaseFile, PostDetectionState};
+use crate::rosetta_compiler::RosettaCompiler;
+use crate::xeno_decoder::XenoDecoder;
+use crate::SplitMix64;
+use std::f64::consts::PI;
+use std::fmt;
+
+// ============================================================================
+// CONJECTURE 1: Universal "Null Manifold" (Cross-Domain β-VAE & Reverse Search)
+// ============================================================================
+
+#[derive(Debug, Clone)]
+pub struct ManifoldScore {
+    pub recon_mse: f64,
+    pub kl_divergence: f64,
+    pub beta_loss: f64,
+    pub latent_mu: Vec<f64>,
+    pub is_off_manifold_anomaly: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct BetaVaeManifold {
+    pub input_dim: usize,
+    pub latent_dim: usize,
+    pub beta: f64,
+    w_mu: Vec<Vec<f64>>,
+    b_mu: Vec<f64>,
+    w_logvar: Vec<Vec<f64>>,
+    b_logvar: Vec<f64>,
+    w_dec: Vec<Vec<f64>>,
+    b_dec: Vec<f64>,
+    pub calibrated_threshold: f64,
+}
+
+impl BetaVaeManifold {
+    pub fn new(input_dim: usize, latent_dim: usize, beta: f64, seed: u64) -> Self {
+        let mut rng = SplitMix64::new(seed);
+        let scale_enc = (1.0 / input_dim.max(1) as f64).sqrt() * 0.5;
+        let scale_dec = (1.0 / latent_dim.max(1) as f64).sqrt() * 0.5;
+
+        let mut init_mat = |rows: usize, cols: usize, scale: f64| -> Vec<Vec<f64>> {
+            (0..rows)
+                .map(|_| (0..cols).map(|_| rng.next_normal() * scale).collect())
+                .collect()
+        };
+
+        Self {
+            input_dim,
+            latent_dim,
+            beta,
+            w_mu: init_mat(latent_dim, input_dim, scale_enc),
+            b_mu: vec![0.0; latent_dim],
+            w_logvar: init_mat(latent_dim, input_dim, scale_enc * 0.2),
+            b_logvar: vec![-1.0; latent_dim],
+            w_dec: init_mat(input_dim, latent_dim, scale_dec),
+            b_dec: vec![0.0; input_dim],
+            calibrated_threshold: 0.05,
+        }
+    }
+
+    fn sigmoid(x: f64) -> f64 {
+        1.0 / (1.0 + (-x.clamp(-30.0, 30.0)).exp())
+    }
+
+    pub fn train_on_background(
+        &mut self,
+        background_patches: &[Vec<f64>],
+        epochs: usize,
+        lr: f64,
+        seed: u64,
+    ) {
+        if background_patches.is_empty() {
+            return;
+        }
+        let mut rng = SplitMix64::new(seed);
+
+        for _ in 0..epochs {
+            for x in background_patches {
+                if x.len() != self.input_dim {
+                    continue;
+                }
+
+                let mut mu = vec![0.0; self.latent_dim];
+                let mut logvar = vec![0.0; self.latent_dim];
+                let mut eps = vec![0.0; self.latent_dim];
+                let mut std_z = vec![0.0; self.latent_dim];
+                let mut z = vec![0.0; self.latent_dim];
+
+                for j in 0..self.latent_dim {
+                    let mut m = self.b_mu[j];
+                    let mut lv = self.b_logvar[j];
+                    for i in 0..self.input_dim {
+                        m += self.w_mu[j][i] * x[i];
+                        lv += self.w_logvar[j][i] * x[i];
+                    }
+                    lv = lv.clamp(-6.0, 2.0);
+                    let e = rng.next_normal();
+                    let s = (0.5 * lv).exp();
+                    mu[j] = m;
+                    logvar[j] = lv;
+                    eps[j] = e;
+                    std_z[j] = s;
+                    z[j] = m + s * e;
+                }
+
+                let mut d_pre_dec = vec![0.0; self.input_dim];
+                let inv_d = 2.0 / self.input_dim as f64;
+                for i in 0..self.input_dim {
+                    let mut pre = self.b_dec[i];
+                    for j in 0..self.latent_dim {
+                        pre += self.w_dec[i][j] * z[j];
+                    }
+                    let sig = Self::sigmoid(pre);
+                    d_pre_dec[i] = inv_d * (sig - x[i]) * sig * (1.0 - sig);
+                }
+
+                let mut d_z = vec![0.0; self.latent_dim];
+                for j in 0..self.latent_dim {
+                    let mut acc = 0.0;
+                    for i in 0..self.input_dim {
+                        acc += d_pre_dec[i] * self.w_dec[i][j];
+                    }
+                    d_z[j] = acc;
+                }
+
+                for i in 0..self.input_dim {
+                    self.b_dec[i] -= lr * d_pre_dec[i];
+                    for j in 0..self.latent_dim {
+                        self.w_dec[i][j] -= lr * d_pre_dec[i] * z[j];
+                    }
+                }
+
+                let kl_scale = self.beta / self.latent_dim as f64;
+                for j in 0..self.latent_dim {
+                    let d_mu = d_z[j] + kl_scale * mu[j];
+                    let d_lv =
+                        d_z[j] * 0.5 * std_z[j] * eps[j] + kl_scale * 0.5 * (logvar[j].exp() - 1.0);
+                    self.b_mu[j] -= lr * d_mu;
+                    self.b_logvar[j] -= lr * d_lv;
+                    for i in 0..self.input_dim {
+                        self.w_mu[j][i] -= lr * d_mu * x[i];
+                        self.w_logvar[j][i] -= lr * d_lv * x[i];
+                    }
+                }
+            }
+        }
+
+        let losses: Vec<f64> = background_patches
+            .iter()
+            .filter(|x| x.len() == self.input_dim)
+            .map(|x| self.score_patch(x).beta_loss)
+            .collect();
+        if !losses.is_empty() {
+            let mean = losses.iter().sum::<f64>() / losses.len() as f64;
+            let var = losses.iter().map(|l| (l - mean).powi(2)).sum::<f64>() / losses.len() as f64;
+            self.calibrated_threshold = mean + 3.0 * var.sqrt().max(1e-4);
+        }
+    }
+
+    pub fn score_patch(&self, x: &[f64]) -> ManifoldScore {
+        let mut mu = vec![0.0; self.latent_dim];
+        let mut kl = 0.0;
+
+        for j in 0..self.latent_dim {
+            let mut m = self.b_mu[j];
+            let mut lv = self.b_logvar[j];
+            for i in 0..self.input_dim.min(x.len()) {
+                m += self.w_mu[j][i] * x[i];
+                lv += self.w_logvar[j][i] * x[i];
+            }
+            lv = lv.clamp(-6.0, 2.0);
+            mu[j] = m;
+            kl += -0.5 * (1.0 + lv - m * m - lv.exp());
+        }
+        kl /= self.latent_dim.max(1) as f64;
+
+        let mut mse = 0.0;
+        for i in 0..self.input_dim.min(x.len()) {
+            let mut pre = self.b_dec[i];
+            for j in 0..self.latent_dim {
+                pre += self.w_dec[i][j] * mu[j];
+            }
+            let x_hat = Self::sigmoid(pre);
+            mse += (x_hat - x[i]).powi(2);
+        }
+        mse /= self.input_dim.max(1) as f64;
+
+        let beta_loss = mse + self.beta * kl;
+        ManifoldScore {
+            recon_mse: mse,
+            kl_divergence: kl,
+            beta_loss,
+            latent_mu: mu,
+            is_off_manifold_anomaly: beta_loss > self.calibrated_threshold,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ReverseArchiveIndex {
+    entries: Vec<(String, Vec<f64>)>,
+}
+
+impl ReverseArchiveIndex {
+    pub fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    pub fn insert_known_rfi(&mut self, label: impl Into<String>, latent: Vec<f64>) {
+        self.entries.push((label.into(), latent));
+    }
+
+    pub fn nearest_rfi_match(&self, query: &[f64]) -> Option<(String, f64)> {
+        self.entries
+            .iter()
+            .map(|(label, vec)| (label.clone(), cosine_similarity(query, vec)))
+            .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+    }
+}
+
+impl Default for ReverseArchiveIndex {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn cosine_similarity(a: &[f64], b: &[f64]) -> f64 {
+    let dot: f64 = a.iter().zip(b.iter()).map(|(x, y)| x * y).sum();
+    let na: f64 = a.iter().map(|x| x * x).sum::<f64>().sqrt();
+    let nb: f64 = b.iter().map(|y| y * y).sum::<f64>().sqrt();
+    if na < 1e-12 || nb < 1e-12 {
+        0.0
+    } else {
+        dot / (na * nb)
+    }
+}
+
+pub fn classical_taylor_tree_efficiency(drift_hz_per_s: f64, unit_drift_hz_per_s: f64) -> f64 {
+    let d = drift_hz_per_s.abs();
+    if d <= unit_drift_hz_per_s {
+        1.0
+    } else {
+        let smeared_channels = (d / unit_drift_hz_per_s).ceil();
+        1.0 / smeared_channels
+    }
+}
+
+// ============================================================================
+// CONJECTURE 2: Entangled-Witness qRNG Litmus Test (Breaking PAP vs. DAT)
+// ============================================================================
+
+#[derive(Debug, Clone, Copy)]
+pub struct BellChshTrial {
+    pub a_basis: u8,
+    pub b_basis: u8,
+    pub outcome_a: i8,
+    pub outcome_b: i8,
+}
+
+#[derive(Debug, Clone)]
+pub struct ChshReport {
+    pub s_witness: f64,
+    pub bell_violated: bool,
+    pub min_entropy_bound_per_bit: f64,
+}
+
+/// Computes the Bell-CHSH witness S = |E(0,0) - E(0,1) + E(1,0) + E(1,1)|
+/// and device-independent conditional min-entropy lower bound for 2 < S <= 2*sqrt(2).
+pub fn compute_chsh_witness(trials: &[BellChshTrial]) -> ChshReport {
+    let mut sums = [[0.0f64; 2]; 2];
+    let mut counts = [[0usize; 2]; 2];
+
+    for t in trials {
+        let a = (t.a_basis & 1) as usize;
+        let b = (t.b_basis & 1) as usize;
+        sums[a][b] += (t.outcome_a * t.outcome_b) as f64;
+        counts[a][b] += 1;
+    }
+
+    let corr = |a: usize, b: usize| -> f64 {
+        if counts[a][b] == 0 {
+            0.0
+        } else {
+            sums[a][b] / counts[a][b] as f64
+        }
+    };
+
+    let s = (corr(0, 0) - corr(0, 1) + corr(1, 0) + corr(1, 1)).abs();
+    let bell_violated = s > 2.0;
+
+    let s_clamped = s.clamp(2.0, 2.0 * 2.0_f64.sqrt());
+    let inner = (2.0 - (s_clamped * s_clamped) / 4.0).max(0.0).sqrt();
+    let min_entropy = if bell_violated {
+        (1.0 - (1.0 + inner).log2()).max(0.0)
+    } else {
+        0.0
+    };
+
+    ChshReport {
+        s_witness: s,
+        bell_violated,
+        min_entropy_bound_per_bit: min_entropy,
+    }
+}
+
+pub fn simulate_bell_trials(count: usize, visibility: f64, seed: u64) -> Vec<BellChshTrial> {
+    let mut rng = SplitMix64::new(seed);
+    let vis = visibility.clamp(0.0, 1.0);
+    let ideal = std::f64::consts::FRAC_1_SQRT_2;
+
+    let mut out = Vec::with_capacity(count);
+    for idx in 0..count {
+        let a_basis = ((idx >> 1) & 1) as u8;
+        let b_basis = (idx & 1) as u8;
+        let target_e = if a_basis == 0 && b_basis == 1 {
+            -ideal * vis
+        } else {
+            ideal * vis
+        };
+        let outcome_a = if rng.next_f64() < 0.5 { 1i8 } else { -1i8 };
+        let p_same = 0.5 * (1.0 + target_e);
+        let outcome_b = if rng.next_f64() < p_same {
+            outcome_a
+        } else {
+            -outcome_a
+        };
+        out.push(BellChshTrial {
+            a_basis,
+            b_basis,
+            outcome_a,
+            outcome_b,
+        });
+    }
+    out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LitmusVerdict {
+    NullConsistentWithChance,
+    DatSelectionSupported,
+    PapPhysicalPerturbationCandidate,
+    DeviceIndependenceCompromised,
+}
+
+#[derive(Debug, Clone)]
+pub struct LitmusForkReport {
+    pub zener_pap_slope: f64,
+    pub di_qrng_pap_slope: f64,
+    pub mean_zener_excess_z2: f64,
+    pub mean_di_excess_z2: f64,
+    pub chsh_delta: f64,
+    pub verdict: LitmusVerdict,
+}
+
+pub struct EntangledWitnessLitmus;
+
+impl EntangledWitnessLitmus {
+    pub fn evaluate_fork(
+        zener_z2_by_n: &[(usize, f64)],
+        di_qrng_z2_by_n: &[(usize, f64)],
+        chsh_baseline: &ChshReport,
+        chsh_active: &ChshReport,
+    ) -> LitmusForkReport {
+        let zener_slope = ols_slope_z2_vs_n(zener_z2_by_n);
+        let di_slope = ols_slope_z2_vs_n(di_qrng_z2_by_n);
+        let mean_zener = mean_excess_z2(zener_z2_by_n);
+        let mean_di = mean_excess_z2(di_qrng_z2_by_n);
+        let chsh_delta = chsh_active.s_witness - chsh_baseline.s_witness;
+
+        let verdict = if !chsh_active.bell_violated {
+            LitmusVerdict::DeviceIndependenceCompromised
+        } else if mean_zener.abs() < 0.25 && mean_di.abs() < 0.25 {
+            LitmusVerdict::NullConsistentWithChance
+        } else if zener_slope > 1e-4 || di_slope > 1e-4 || chsh_delta.abs() > 0.15 {
+            LitmusVerdict::PapPhysicalPerturbationCandidate
+        } else {
+            LitmusVerdict::DatSelectionSupported
+        };
+
+        LitmusForkReport {
+            zener_pap_slope: zener_slope,
+            di_qrng_pap_slope: di_slope,
+            mean_zener_excess_z2: mean_zener,
+            mean_di_excess_z2: mean_di,
+            chsh_delta,
+            verdict,
+        }
+    }
+}
+
+fn mean_excess_z2(series: &[(usize, f64)]) -> f64 {
+    if series.is_empty() {
+        return 0.0;
+    }
+    series.iter().map(|(_, z2)| z2 - 1.0).sum::<f64>() / series.len() as f64
+}
+
+fn ols_slope_z2_vs_n(series: &[(usize, f64)]) -> f64 {
+    if series.len() < 2 {
+        return 0.0;
+    }
+    let m = series.len() as f64;
+    let sx: f64 = series.iter().map(|(n, _)| *n as f64).sum();
+    let sy: f64 = series.iter().map(|(_, z2)| z2 - 1.0).sum();
+    let sxx: f64 = series.iter().map(|(n, _)| (*n as f64).powi(2)).sum();
+    let sxy: f64 = series.iter().map(|(n, z2)| (*n as f64) * (z2 - 1.0)).sum();
+    let den = m * sxx - sx * sx;
+    if den.abs() < 1e-12 {
+        0.0
+    } else {
+        (m * sxy - sx * sy) / den
+    }
+}
+
+// ============================================================================
+// CONJECTURE 3: Resolution-Induced Target Mimicry (Unitary + Orthogonal Veto)
+// ============================================================================
+
+#[derive(Debug, Clone, Copy)]
+pub struct Complex64 {
+    pub re: f64,
+    pub im: f64,
+}
+
+impl Complex64 {
+    pub fn new(re: f64, im: f64) -> Self {
+        Self { re, im }
+    }
+    pub fn norm_sq(self) -> f64 {
+        self.re * self.re + self.im * self.im
+    }
+    pub fn abs(self) -> f64 {
+        self.norm_sq().sqrt()
+    }
+}
+
+pub fn unitary_dft(frame: &[f64]) -> Vec<Complex64> {
+    let n = frame.len();
+    let scale = 1.0 / (n as f64).sqrt();
+    let mut out = Vec::with_capacity(n);
+    for k in 0..n {
+        let mut re = 0.0;
+        let mut im = 0.0;
+        for (t, &x) in frame.iter().enumerate() {
+            let angle = -2.0 * PI * (k as f64) * (t as f64) / (n as f64);
+            re += x * angle.cos();
+            im += x * angle.sin();
+        }
+        out.push(Complex64::new(re * scale, im * scale));
+    }
+    out
+}
+
+pub fn unitary_idft(spec: &[Complex64]) -> Vec<f64> {
+    let n = spec.len();
+    let scale = 1.0 / (n as f64).sqrt();
+    let mut out = Vec::with_capacity(n);
+    for t in 0..n {
+        let mut re = 0.0;
+        for (k, c) in spec.iter().enumerate() {
+            let angle = 2.0 * PI * (k as f64) * (t as f64) / (n as f64);
+            re += c.re * angle.cos() - c.im * angle.sin();
+        }
+        out.push(re * scale);
+    }
+    out
+}
+
+pub fn aggressive_spectral_subtraction(
+    frames: &[Vec<f64>],
+    noise_psd: &[f64],
+    alpha: f64,
+    floor_beta: f64,
+) -> Vec<Vec<f64>> {
+    frames
+        .iter()
+        .map(|frame| {
+            let spec = unitary_dft(frame);
+            let filtered: Vec<Complex64> = spec
+                .iter()
+                .enumerate()
+                .map(|(k, &c)| {
+                    let mag_sq = c.norm_sq();
+                    let n_pow = noise_psd.get(k).copied().unwrap_or(0.0);
+                    let cleaned_sq = (mag_sq - alpha * n_pow).max(floor_beta * mag_sq);
+                    let gain = if mag_sq > 1e-12 {
+                        (cleaned_sq / mag_sq).sqrt()
+                    } else {
+                        0.0
+                    };
+                    Complex64::new(c.re * gain, c.im * gain)
+                })
+                .collect();
+            unitary_idft(&filtered)
+        })
+        .collect()
+}
+
+pub fn unitary_phase_preserving_denoise(
+    frames: &[Vec<f64>],
+    noise_psd: &[f64],
+    smoothing_lambda: f64,
+) -> Vec<Vec<f64>> {
+    let specs: Vec<Vec<Complex64>> = frames.iter().map(|f| unitary_dft(f)).collect();
+    let n_frames = specs.len();
+    if n_frames == 0 {
+        return Vec::new();
+    }
+    let n_bins = specs[0].len();
+    let lam = smoothing_lambda.clamp(0.1, 10.0);
+
+    (0..n_frames)
+        .map(|t| {
+            let filtered: Vec<Complex64> = (0..n_bins)
+                .map(|k| {
+                    let t_lo = t.saturating_sub(1);
+                    let t_hi = (t + 1).min(n_frames - 1);
+                    let k_lo = k.saturating_sub(1);
+                    let k_hi = (k + 1).min(n_bins - 1);
+                    let mut local_sum = 0.0;
+                    let mut cnt = 0usize;
+                    for frame in &specs[t_lo..=t_hi] {
+                        for bin in &frame[k_lo..=k_hi] {
+                            local_sum += bin.norm_sq();
+                            cnt += 1;
+                        }
+                    }
+                    let local_pow = local_sum / cnt.max(1) as f64;
+                    let n_pow = noise_psd.get(k).copied().unwrap_or(1e-6).max(1e-6);
+                    let snr_prior = ((local_pow - n_pow) / n_pow).max(0.0);
+                    let gain = snr_prior / (snr_prior + lam);
+                    let c = specs[t][k];
+                    Complex64::new(c.re * gain, c.im * gain)
+                })
+                .collect();
+            unitary_idft(&filtered)
+        })
+        .collect()
+}
+
+pub fn musical_noise_index(frames: &[Vec<f64>]) -> f64 {
+    let mut mags = Vec::new();
+    for frame in frames {
+        for c in unitary_dft(frame) {
+            mags.push(c.abs());
+        }
+    }
+    if mags.len() < 4 {
+        return 0.0;
+    }
+    let n = mags.len() as f64;
+    let mean = mags.iter().sum::<f64>() / n;
+    let var = mags.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / n;
+    if var < 1e-18 {
+        return 0.0;
+    }
+    let m4 = mags.iter().map(|x| (x - mean).powi(4)).sum::<f64>() / n;
+    (m4 / (var * var)) - 3.0
+}
+
+#[derive(Debug, Clone)]
+pub struct WidePsfCandidate {
+    pub id: String,
+    pub ra_arcsec: f64,
+    pub dec_arcsec: f64,
+    pub psf_radius_arcsec: f64,
+    pub ir_excess_sigma: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct HighResSource {
+    pub id: String,
+    pub ra_arcsec: f64,
+    pub dec_arcsec: f64,
+    pub catalog: String,
+    pub radio_flux_mjy: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum OrthogonalVetoVerdict {
+    VetoedPsfBlendBackgroundSource {
+        interloper_id: String,
+        catalog: String,
+        offset_arcsec: f64,
+    },
+    SurvivedOrthogonalVeto,
+}
+
+pub fn orthogonal_resolution_veto(
+    candidate: &WidePsfCandidate,
+    high_res_catalog: &[HighResSource],
+) -> OrthogonalVetoVerdict {
+    for src in high_res_catalog {
+        let dra = src.ra_arcsec - candidate.ra_arcsec;
+        let ddec = src.dec_arcsec - candidate.dec_arcsec;
+        let offset = (dra * dra + ddec * ddec).sqrt();
+        if offset >= 0.3 && offset <= candidate.psf_radius_arcsec {
+            return OrthogonalVetoVerdict::VetoedPsfBlendBackgroundSource {
+                interloper_id: src.id.clone(),
+                catalog: src.catalog.clone(),
+                offset_arcsec: offset,
+            };
+        }
+    }
+    OrthogonalVetoVerdict::SurvivedOrthogonalVeto
+}
+
+// ============================================================================
+// CONJECTURE 4: Epistemic-Containment Symmetry (Zero-Semantics Quarantine)
+// ============================================================================
+
+#[derive(Clone)]
+pub struct QuarantinedPayload {
+    source_id: String,
+    raw_bits: Vec<bool>,
+    ababab_localized: bool,
+}
+
+impl fmt::Debug for QuarantinedPayload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "QuarantinedPayload(source={}, bits={}, <REDACTED: ZERO-SEMANTICS QUARANTINE>)",
+            self.source_id,
+            self.raw_bits.len()
+        )
+    }
+}
+
+impl QuarantinedPayload {
+    pub fn seal(source_id: impl Into<String>, raw_bits: Vec<bool>, ababab_localized: bool) -> Self {
+        Self {
+            source_id: source_id.into(),
+            raw_bits,
+            ababab_localized,
+        }
+    }
+
+    pub fn source_id(&self) -> &str {
+        &self.source_id
+    }
+
+    pub fn bit_len(&self) -> usize {
+        self.raw_bits.len()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct StructuralQuarantineReport {
+    pub source_id: String,
+    pub shannon_entropy: f64,
+    pub lz77_ratio: f64,
+    pub zipf_slope: f64,
+    pub ababab_localized: bool,
+    pub passes_structural_screen: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QuarantineError {
+    FailedStructuralScreen,
+    CaseNotConfirmedWithDualArchives,
+    SemanticUnsealQuorumFailed(String),
+}
+
+pub struct QuarantineVault;
+
+impl QuarantineVault {
+    pub fn inspect_structure(payload: &QuarantinedPayload) -> StructuralQuarantineReport {
+        let bytes = RosettaCompiler::bits_to_bytes(&payload.raw_bits);
+        let entropy = XenoDecoder::shannon_entropy(&bytes);
+        let lz77 = XenoDecoder::lz77_compression_ratio(&bytes);
+        let zipf = XenoDecoder::zipf_slope(&bytes);
+
+        let in_intelligence_band = (1.5..=7.6).contains(&entropy) && (0.15..=0.90).contains(&lz77);
+        let passes = payload.ababab_localized && in_intelligence_band;
+
+        StructuralQuarantineReport {
+            source_id: payload.source_id.clone(),
+            shannon_entropy: entropy,
+            lz77_ratio: lz77,
+            zipf_slope: zipf,
+            ababab_localized: payload.ababab_localized,
+            passes_structural_screen: passes,
+        }
+    }
+
+    pub fn unseal_for_semantics(
+        payload: &QuarantinedPayload,
+        case_file: &Iaa2026CaseFile,
+        unseal_gate: &DarkForestGate,
+        shares: &[CustodianShare],
+    ) -> Result<Vec<bool>, QuarantineError> {
+        let report = Self::inspect_structure(payload);
+        if !report.passes_structural_screen {
+            return Err(QuarantineError::FailedStructuralScreen);
+        }
+        if case_file.state != PostDetectionState::ConfirmedOpenlyDisseminated {
+            return Err(QuarantineError::CaseNotConfirmedWithDualArchives);
+        }
+        unseal_gate
+            .verify_quorum(shares)
+            .map_err(|e: GateError| QuarantineError::SemanticUnsealQuorumFailed(e.to_string()))?;
+
+        Ok(payload.raw_bits.clone())
+    }
+}
+
+// ============================================================================
+// CONJECTURE 5: Closed-Loop Sham-Blinded Neuro-Telemetry for Field Contact
+// ============================================================================
+
+#[derive(Debug, Clone)]
+pub struct ObserverBiometrics {
+    pub timestamp_ns: u128,
+    pub qeeg_gamma_25_60hz_uv2: f64,
+    pub schumann_7_81hz_phase_lock: f64,
+    pub hrv_coherence_ratio: f64,
+    pub trait_absorption_score: f64,
+    pub temporal_lobe_signs_score: f64,
+}
+
+impl ObserverBiometrics {
+    pub fn is_high_coherence(&self) -> bool {
+        self.hrv_coherence_ratio >= 0.80 && self.schumann_7_81hz_phase_lock >= 0.80
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SkyTelemetryFrame {
+    pub timestamp_ns: u128,
+    pub ads_b_match: bool,
+    pub norad_tle_flare_match: bool,
+    pub multi_sensor_sigma: f64,
+}
+
+impl SkyTelemetryFrame {
+    pub fn is_vetoed_physical_anomaly(&self) -> bool {
+        !self.ads_b_match && !self.norad_tle_flare_match && self.multi_sensor_sigma >= 5.0
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FieldObservationInput {
+    pub observer_believed_active: bool,
+    pub biometrics: ObserverBiometrics,
+    pub sky_frame: SkyTelemetryFrame,
+    pub subjective_contact_report: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NeuroLoopVerdict {
+    NullNoPhysicalCorrelation,
+    ExpectationBiasOrSatelliteFlareDominated,
+    ActiveCoherencePhysicalCorrelationCandidate,
+}
+
+#[derive(Debug, Clone)]
+pub struct ShamBlindedReport {
+    pub session_id: String,
+    pub schedule_commitment_hash: u64,
+    pub total_trials: usize,
+    pub active_physical_hits: usize,
+    pub sham_physical_hits: usize,
+    pub high_coherence_physical_hits: usize,
+    pub subjective_reports_during_sham_or_flare: usize,
+    pub verdict: NeuroLoopVerdict,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NeuroLoopError {
+    InvalidTrialCount,
+    SessionAlreadyFull,
+    SessionIncomplete { recorded: usize, required: usize },
+}
+
+pub struct ShamBlindedSession {
+    session_id: String,
+    schedule_active: Vec<bool>,
+    schedule_commitment_hash: u64,
+    observations: Vec<FieldObservationInput>,
+}
+
+impl ShamBlindedSession {
+    pub fn register(
+        session_id: impl Into<String>,
+        fixed_trials: usize,
+        seed: u64,
+    ) -> Result<Self, NeuroLoopError> {
+        if fixed_trials < 4 || !fixed_trials.is_multiple_of(2) {
+            return Err(NeuroLoopError::InvalidTrialCount);
+        }
+        let mut schedule = Vec::with_capacity(fixed_trials);
+        for i in 0..fixed_trials {
+            schedule.push(i < fixed_trials / 2);
+        }
+        let mut rng = SplitMix64::new(seed);
+        for i in (1..fixed_trials).rev() {
+            let j = (rng.next_u64() as usize) % (i + 1);
+            schedule.swap(i, j);
+        }
+        let commitment = fnv1a_schedule_hash(&schedule, seed);
+
+        Ok(Self {
+            session_id: session_id.into(),
+            schedule_active: schedule,
+            schedule_commitment_hash: commitment,
+            observations: Vec::with_capacity(fixed_trials),
+        })
+    }
+
+    pub fn commitment_hash(&self) -> u64 {
+        self.schedule_commitment_hash
+    }
+
+    pub fn record_observation(
+        &mut self,
+        obs: FieldObservationInput,
+    ) -> Result<usize, NeuroLoopError> {
+        if self.observations.len() >= self.schedule_active.len() {
+            return Err(NeuroLoopError::SessionAlreadyFull);
+        }
+        self.observations.push(obs);
+        Ok(self.observations.len())
+    }
+
+    pub fn unblind_and_evaluate(&self) -> Result<ShamBlindedReport, NeuroLoopError> {
+        if self.observations.len() < self.schedule_active.len() {
+            return Err(NeuroLoopError::SessionIncomplete {
+                recorded: self.observations.len(),
+                required: self.schedule_active.len(),
+            });
+        }
+
+        let mut active_phys = 0usize;
+        let mut sham_phys = 0usize;
+        let mut high_coh_phys = 0usize;
+        let mut subj_sham_or_flare = 0usize;
+
+        for (obs, &is_active) in self.observations.iter().zip(self.schedule_active.iter()) {
+            let phys = obs.sky_frame.is_vetoed_physical_anomaly();
+            if phys {
+                if is_active {
+                    active_phys += 1;
+                } else {
+                    sham_phys += 1;
+                }
+                if obs.biometrics.is_high_coherence() {
+                    high_coh_phys += 1;
+                }
+            }
+            if obs.subjective_contact_report
+                && (!is_active
+                    || obs.sky_frame.norad_tle_flare_match
+                    || obs.sky_frame.ads_b_match)
+            {
+                subj_sham_or_flare += 1;
+            }
+        }
+
+        let verdict = if active_phys > sham_phys + 1 && high_coh_phys >= active_phys / 2 {
+            NeuroLoopVerdict::ActiveCoherencePhysicalCorrelationCandidate
+        } else if subj_sham_or_flare > 0 && active_phys <= sham_phys {
+            NeuroLoopVerdict::ExpectationBiasOrSatelliteFlareDominated
+        } else {
+            NeuroLoopVerdict::NullNoPhysicalCorrelation
+        };
+
+        Ok(ShamBlindedReport {
+            session_id: self.session_id.clone(),
+            schedule_commitment_hash: self.schedule_commitment_hash,
+            total_trials: self.schedule_active.len(),
+            active_physical_hits: active_phys,
+            sham_physical_hits: sham_phys,
+            high_coherence_physical_hits: high_coh_phys,
+            subjective_reports_during_sham_or_flare: subj_sham_or_flare,
+            verdict,
+        })
+    }
+}
+
+fn fnv1a_schedule_hash(schedule: &[bool], salt: u64) -> u64 {
+    let mut hash: u64 = 0xCBF2_9CE4_8422_2325 ^ salt;
+    for &b in schedule {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    hash
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn null_manifold_separates_structured_anomaly_from_natural_background() {
+        let mut rng = SplitMix64::new(42);
+        let bg: Vec<Vec<f64>> = (0..60)
+            .map(|_| (0..16).map(|_| 0.45 + 0.08 * rng.next_f64()).collect())
+            .collect();
+
+        let mut vae = BetaVaeManifold::new(16, 4, 1.5, 99);
+        vae.train_on_background(&bg, 25, 0.08, 123);
+
+        let normal_test: Vec<f64> = (0..16).map(|_| 0.46 + 0.06 * rng.next_f64()).collect();
+        let hopping_signal: Vec<f64> = (0..16)
+            .map(|i| if i % 4 == 0 { 0.99 } else { 0.02 })
+            .collect();
+
+        let s_bg = vae.score_patch(&normal_test);
+        let s_sig = vae.score_patch(&hopping_signal);
+        assert!(s_sig.beta_loss > s_bg.beta_loss * 2.0);
+        assert!(s_sig.is_off_manifold_anomaly);
+        assert!(classical_taylor_tree_efficiency(1.53, 0.153) <= 0.11);
+    }
+
+    #[test]
+    fn entangled_witness_distinguishes_dat_from_pap_and_compromise() {
+        let base_trials = simulate_bell_trials(4000, 0.98, 10);
+        let active_trials = simulate_bell_trials(4000, 0.98, 11);
+        let base_chsh = compute_chsh_witness(&base_trials);
+        let active_chsh = compute_chsh_witness(&active_trials);
+        assert!(base_chsh.bell_violated);
+        assert!(base_chsh.min_entropy_bound_per_bit > 0.2);
+
+        let dat_zener = vec![(200, 1.6), (2000, 1.58), (10000, 1.62)];
+        let dat_di = vec![(200, 1.59), (2000, 1.61), (10000, 1.60)];
+        let dat_rep =
+            EntangledWitnessLitmus::evaluate_fork(&dat_zener, &dat_di, &base_chsh, &active_chsh);
+        assert_eq!(dat_rep.verdict, LitmusVerdict::DatSelectionSupported);
+
+        let pap_zener = vec![(200, 1.2), (2000, 3.0), (10000, 11.0)];
+        let pap_di = vec![(200, 1.2), (2000, 2.9), (10000, 10.8)];
+        let pap_rep =
+            EntangledWitnessLitmus::evaluate_fork(&pap_zener, &pap_di, &base_chsh, &active_chsh);
+        assert_eq!(
+            pap_rep.verdict,
+            LitmusVerdict::PapPhysicalPerturbationCandidate
+        );
+    }
+
+    #[test]
+    fn unitary_veto_suppresses_musical_noise_and_catches_wise_psf_blend() {
+        let mut rng = SplitMix64::new(7);
+        let frames: Vec<Vec<f64>> = (0..12)
+            .map(|_| (0..32).map(|_| rng.next_normal() * 0.5).collect())
+            .collect();
+        let noise_psd = vec![0.25; 32];
+
+        let agg = aggressive_spectral_subtraction(&frames, &noise_psd, 3.5, 0.01);
+        let uni = unitary_phase_preserving_denoise(&frames, &noise_psd, 1.2);
+        assert!(musical_noise_index(&uni) < musical_noise_index(&agg));
+
+        let wise_cand = WidePsfCandidate {
+            id: "HEPHAISTOS-G".into(),
+            ra_arcsec: 100.0,
+            dec_arcsec: 200.0,
+            psf_radius_arcsec: 6.5,
+            ir_excess_sigma: 6.1,
+        };
+        let vlass_dog = HighResSource {
+            id: "VLASS-DOG-01".into(),
+            ra_arcsec: 102.4,
+            dec_arcsec: 201.0,
+            catalog: "VLASS".into(),
+            radio_flux_mjy: 4.8,
+        };
+        assert!(matches!(
+            orthogonal_resolution_veto(&wise_cand, &[vlass_dog]),
+            OrthogonalVetoVerdict::VetoedPsfBlendBackgroundSource { .. }
+        ));
+    }
+
+    #[test]
+    fn zero_semantics_quarantine_blocks_unsealing_until_confirmed_and_quorum_met() {
+        let phrase = b"PRIME-2-3-5-7-11::ROSETTA-SEMANTIC-PAYLOAD::";
+        let bytes: Vec<u8> = phrase.iter().copied().cycle().take(256).collect();
+        let payload =
+            QuarantinedPayload::seal("SOI-Q-1", RosettaCompiler::bytes_to_bits(&bytes), true);
+
+        let debug_str = format!("{:?}", payload);
+        assert!(debug_str.contains("REDACTED"));
+
+        let mut case = Iaa2026CaseFile::open_candidate("SOI-Q-1", true);
+        let (gate, shares) = DarkForestGate::provision(0x1234_5678, 3, 5, 88).unwrap();
+
+        assert_eq!(
+            QuarantineVault::unseal_for_semantics(&payload, &case, &gate, &shares[0..3]),
+            Err(QuarantineError::CaseNotConfirmedWithDualArchives)
+        );
+
+        case.start_verification().unwrap();
+        case.add_facility_confirmation("GBT");
+        case.add_facility_confirmation("Parkes");
+        case.commit_archive_mirror("repo://na");
+        case.commit_archive_mirror("repo://eu");
+        case.confirm_detection().unwrap();
+
+        assert!(matches!(
+            QuarantineVault::unseal_for_semantics(&payload, &case, &gate, &shares[0..2]),
+            Err(QuarantineError::SemanticUnsealQuorumFailed(_))
+        ));
+
+        let unsealed =
+            QuarantineVault::unseal_for_semantics(&payload, &case, &gate, &shares[0..3]).unwrap();
+        assert_eq!(unsealed.len(), payload.bit_len());
+    }
+
+    #[test]
+    fn sham_blinded_neuro_loop_detects_expectation_bias_under_flare_sham() {
+        let mut session = ShamBlindedSession::register("FIELD-SHAM-01", 6, 55).unwrap();
+        for i in 0..6 {
+            session
+                .record_observation(FieldObservationInput {
+                    observer_believed_active: true,
+                    biometrics: ObserverBiometrics {
+                        timestamp_ns: 1_000_000 + i * 1_000,
+                        qeeg_gamma_25_60hz_uv2: 18.0,
+                        schumann_7_81hz_phase_lock: 0.45,
+                        hrv_coherence_ratio: 0.50,
+                        trait_absorption_score: 0.88,
+                        temporal_lobe_signs_score: 0.72,
+                    },
+                    sky_frame: SkyTelemetryFrame {
+                        timestamp_ns: 1_000_000 + i * 1_000,
+                        ads_b_match: false,
+                        norad_tle_flare_match: true,
+                        multi_sensor_sigma: 6.2,
+                    },
+                    subjective_contact_report: true,
+                })
+                .unwrap();
+        }
+        let report = session.unblind_and_evaluate().unwrap();
+        assert_eq!(report.active_physical_hits, 0);
+        assert_eq!(
+            report.verdict,
+            NeuroLoopVerdict::ExpectationBiasOrSatelliteFlareDominated
+        );
+    }
+}
