@@ -1,10 +1,11 @@
-//! Five Cross-Domain Experimental Protocols (XenoLink v0.3)
+//! Five Cross-Domain Experimental Protocols (XenoLink v0.6)
 
 use crate::aegis_sandbox::{CustodianShare, DarkForestGate, GateError};
+use crate::hardware;
 use crate::protocol_v2::{Iaa2026CaseFile, PostDetectionState};
 use crate::rosetta_compiler::RosettaCompiler;
 use crate::xeno_decoder::XenoDecoder;
-use crate::SplitMix64;
+use crate::{sha256_hex, SplitMix64};
 use std::f64::consts::PI;
 use std::fmt;
 
@@ -32,6 +33,8 @@ pub struct BetaVaeManifold {
     b_logvar: Vec<f64>,
     w_dec: Vec<Vec<f64>>,
     b_dec: Vec<f64>,
+    feature_min: Vec<f64>,
+    feature_max: Vec<f64>,
     pub calibrated_threshold: f64,
 }
 
@@ -57,12 +60,68 @@ impl BetaVaeManifold {
             b_logvar: vec![-1.0; latent_dim],
             w_dec: init_mat(input_dim, latent_dim, scale_dec),
             b_dec: vec![0.0; input_dim],
+            feature_min: vec![0.0; input_dim],
+            feature_max: vec![1.0; input_dim],
             calibrated_threshold: 0.05,
         }
     }
 
     fn sigmoid(x: f64) -> f64 {
         1.0 / (1.0 + (-x.clamp(-30.0, 30.0)).exp())
+    }
+
+    fn fit_feature_bounds(&mut self, patches: &[Vec<f64>]) {
+        let mut mins = vec![f64::INFINITY; self.input_dim];
+        let mut maxs = vec![f64::NEG_INFINITY; self.input_dim];
+        let mut count = 0usize;
+
+        for x in patches {
+            if x.len() != self.input_dim {
+                continue;
+            }
+            count += 1;
+            for i in 0..self.input_dim {
+                if x[i].is_finite() {
+                    if x[i] < mins[i] {
+                        mins[i] = x[i];
+                    }
+                    if x[i] > maxs[i] {
+                        maxs[i] = x[i];
+                    }
+                }
+            }
+        }
+        if count == 0 {
+            return;
+        }
+        for i in 0..self.input_dim {
+            if !mins[i].is_finite() || !maxs[i].is_finite() {
+                self.feature_min[i] = 0.0;
+                self.feature_max[i] = 1.0;
+            } else if (maxs[i] - mins[i]).abs() < 1e-9 {
+                self.feature_min[i] = mins[i] - 0.5;
+                self.feature_max[i] = mins[i] + 0.5;
+            } else {
+                self.feature_min[i] = mins[i];
+                self.feature_max[i] = maxs[i];
+            }
+        }
+    }
+
+    fn normalize_into(&self, raw: &[f64]) -> Vec<f64> {
+        let mut out = vec![0.5; self.input_dim];
+        let n = self.input_dim.min(raw.len());
+        for i in 0..n {
+            let span = (self.feature_max[i] - self.feature_min[i]).max(1e-9);
+            let v = if raw[i].is_finite() {
+                (raw[i] - self.feature_min[i]) / span
+            } else {
+                0.5
+            };
+            // Keep values finite while preserving large out-of-range excursions for anomaly scoring.
+            out[i] = v.clamp(-4.0, 5.0);
+        }
+        out
     }
 
     pub fn train_on_background(
@@ -75,14 +134,20 @@ impl BetaVaeManifold {
         if background_patches.is_empty() {
             return;
         }
+        self.fit_feature_bounds(background_patches);
+        let normed: Vec<Vec<f64>> = background_patches
+            .iter()
+            .filter(|x| x.len() == self.input_dim)
+            .map(|x| self.normalize_into(x))
+            .collect();
+        if normed.is_empty() {
+            return;
+        }
+
         let mut rng = SplitMix64::new(seed);
 
         for _ in 0..epochs {
-            for x in background_patches {
-                if x.len() != self.input_dim {
-                    continue;
-                }
-
+            for x in &normed {
                 let mut mu = vec![0.0; self.latent_dim];
                 let mut logvar = vec![0.0; self.latent_dim];
                 let mut eps = vec![0.0; self.latent_dim];
@@ -160,14 +225,15 @@ impl BetaVaeManifold {
         }
     }
 
-    pub fn score_patch(&self, x: &[f64]) -> ManifoldScore {
+    pub fn score_patch(&self, raw_x: &[f64]) -> ManifoldScore {
+        let x = self.normalize_into(raw_x);
         let mut mu = vec![0.0; self.latent_dim];
         let mut kl = 0.0;
 
         for j in 0..self.latent_dim {
             let mut m = self.b_mu[j];
             let mut lv = self.b_logvar[j];
-            for i in 0..self.input_dim.min(x.len()) {
+            for i in 0..self.input_dim {
                 m += self.w_mu[j][i] * x[i];
                 lv += self.w_logvar[j][i] * x[i];
             }
@@ -178,7 +244,7 @@ impl BetaVaeManifold {
         kl /= self.latent_dim.max(1) as f64;
 
         let mut mse = 0.0;
-        for i in 0..self.input_dim.min(x.len()) {
+        for i in 0..self.input_dim {
             let mut pre = self.b_dec[i];
             for j in 0..self.latent_dim {
                 pre += self.w_dec[i][j] * mu[j];
@@ -265,12 +331,16 @@ pub struct BellChshTrial {
 #[derive(Debug, Clone)]
 pub struct ChshReport {
     pub s_witness: f64,
+    pub s_std_err: f64,
+    pub sigma_above_classical: f64,
+    pub min_pair_count: usize,
     pub bell_violated: bool,
     pub min_entropy_bound_per_bit: f64,
 }
 
-/// Computes the Bell-CHSH witness S = |E(0,0) - E(0,1) + E(1,0) + E(1,1)|
-/// and device-independent conditional min-entropy lower bound for 2 < S <= 2*sqrt(2).
+/// Computes the Bell-CHSH witness S = |E(0,0) - E(0,1) + E(1,0) + E(1,1)|,
+/// its standard error from binomial correlator variance, sigma above the
+/// classical bound S <= 2, and device-independent conditional min-entropy lower bound.
 pub fn compute_chsh_witness(trials: &[BellChshTrial]) -> ChshReport {
     let mut sums = [[0.0f64; 2]; 2];
     let mut counts = [[0usize; 2]; 2];
@@ -290,8 +360,43 @@ pub fn compute_chsh_witness(trials: &[BellChshTrial]) -> ChshReport {
         }
     };
 
-    let s = (corr(0, 0) - corr(0, 1) + corr(1, 0) + corr(1, 1)).abs();
-    let bell_violated = s > 2.0;
+    let min_pair_count = counts[0][0]
+        .min(counts[0][1])
+        .min(counts[1][0])
+        .min(counts[1][1]);
+
+    let e00 = corr(0, 0);
+    let e01 = corr(0, 1);
+    let e10 = corr(1, 0);
+    let e11 = corr(1, 1);
+    let s = (e00 - e01 + e10 + e11).abs();
+
+    let pair_var = |e: f64, n: usize| -> f64 {
+        if n == 0 {
+            f64::INFINITY
+        } else {
+            let nf = n as f64;
+            ((1.0 - e * e).max(0.0) / nf).max(1.0 / (nf * nf))
+        }
+    };
+    let total_var = pair_var(e00, counts[0][0])
+        + pair_var(e01, counts[0][1])
+        + pair_var(e10, counts[1][0])
+        + pair_var(e11, counts[1][1]);
+    let s_std_err = if total_var.is_finite() {
+        total_var.sqrt()
+    } else {
+        f64::INFINITY
+    };
+
+    let sigma_above_classical = if min_pair_count > 0 && s > 2.0 && s_std_err.is_finite() && s_std_err > 0.0 {
+        (s - 2.0) / s_std_err
+    } else {
+        0.0
+    };
+
+    // Require >= 10 trials in every basis pair and >= 3σ above the classical S=2 bound.
+    let bell_violated = min_pair_count >= 10 && s > 2.0 && sigma_above_classical >= 3.0;
 
     let s_clamped = s.clamp(2.0, 2.0 * 2.0_f64.sqrt());
     let inner = (2.0 - (s_clamped * s_clamped) / 4.0).max(0.0).sqrt();
@@ -303,6 +408,9 @@ pub fn compute_chsh_witness(trials: &[BellChshTrial]) -> ChshReport {
 
     ChshReport {
         s_witness: s,
+        s_std_err,
+        sigma_above_classical,
+        min_pair_count,
         bell_violated,
         min_entropy_bound_per_bit: min_entropy,
     }
@@ -441,7 +549,18 @@ impl Complex64 {
 
 pub fn unitary_dft(frame: &[f64]) -> Vec<Complex64> {
     let n = frame.len();
+    if n == 0 {
+        return Vec::new();
+    }
     let scale = 1.0 / (n as f64).sqrt();
+    if n.is_power_of_two() {
+        let mut buf: Vec<(f64, f64)> = frame.iter().map(|&x| (x, 0.0)).collect();
+        hardware::fft_radix2(&mut buf);
+        return buf
+            .into_iter()
+            .map(|(re, im)| Complex64::new(re * scale, im * scale))
+            .collect();
+    }
     let mut out = Vec::with_capacity(n);
     for k in 0..n {
         let mut re = 0.0;
@@ -458,7 +577,15 @@ pub fn unitary_dft(frame: &[f64]) -> Vec<Complex64> {
 
 pub fn unitary_idft(spec: &[Complex64]) -> Vec<f64> {
     let n = spec.len();
+    if n == 0 {
+        return Vec::new();
+    }
     let scale = 1.0 / (n as f64).sqrt();
+    if n.is_power_of_two() {
+        let mut buf: Vec<(f64, f64)> = spec.iter().map(|c| (c.re, -c.im)).collect();
+        hardware::fft_radix2(&mut buf);
+        return buf.into_iter().map(|(re, _)| re * scale).collect();
+    }
     let mut out = Vec::with_capacity(n);
     for t in 0..n {
         let mut re = 0.0;
@@ -469,6 +596,33 @@ pub fn unitary_idft(spec: &[Complex64]) -> Vec<f64> {
         out.push(re * scale);
     }
     out
+}
+
+/// Estimates per-bin noise PSD empirically as the median power across all frames.
+pub fn estimate_noise_psd(frames: &[Vec<f64>]) -> Vec<f64> {
+    let Some(first) = frames.first() else {
+        return Vec::new();
+    };
+    let n_bins = first.len();
+    if n_bins == 0 {
+        return Vec::new();
+    }
+    let specs: Vec<Vec<Complex64>> = frames
+        .iter()
+        .filter(|f| f.len() == n_bins)
+        .map(|f| unitary_dft(f))
+        .collect();
+    if specs.is_empty() {
+        return vec![1e-6; n_bins];
+    }
+    let mut psd = Vec::with_capacity(n_bins);
+    for k in 0..n_bins {
+        let mut vals: Vec<f64> = specs.iter().map(|s| s[k].norm_sq()).collect();
+        vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let med = vals[vals.len() / 2];
+        psd.push(med.max(1e-9));
+    }
+    psd
 }
 
 pub fn aggressive_spectral_subtraction(
@@ -670,23 +824,71 @@ pub enum QuarantineError {
 pub struct QuarantineVault;
 
 impl QuarantineVault {
-    pub fn inspect_structure(payload: &QuarantinedPayload) -> StructuralQuarantineReport {
-        let bytes = RosettaCompiler::bits_to_bytes(&payload.raw_bits);
-        let entropy = XenoDecoder::shannon_entropy(&bytes);
-        let lz77 = XenoDecoder::lz77_compression_ratio(&bytes);
-        let zipf = XenoDecoder::zipf_slope(&bytes);
+    /// Detects repeating periodic structure in a byte buffer via lag coincidence
+    /// and normalized autocorrelation without parsing semantics.
+    pub fn detect_periodic_cadence(bytes: &[u8]) -> bool {
+        let n = bytes.len().min(32_768);
+        if n < 16 {
+            return false;
+        }
+        let slice = &bytes[..n];
+        let max_lag = (n / 2).min(64);
+
+        let mean = slice.iter().map(|&b| f64::from(b)).sum::<f64>() / n as f64;
+        let var = slice
+            .iter()
+            .map(|&b| (f64::from(b) - mean).powi(2))
+            .sum::<f64>();
+
+        for lag in 1..=max_lag {
+            let pairs = n - lag;
+            let mut exact = 0usize;
+            let mut cov = 0.0;
+            for i in 0..pairs {
+                if slice[i] == slice[i + lag] {
+                    exact += 1;
+                }
+                if var > 1e-9 {
+                    cov += (f64::from(slice[i]) - mean) * (f64::from(slice[i + lag]) - mean);
+                }
+            }
+            let exact_ratio = exact as f64 / pairs as f64;
+            let autocorr = if var > 1e-9 { cov / var } else { 0.0 };
+            if exact_ratio >= 0.35 || autocorr >= 0.45 {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Inspects raw bytes directly without expanding them into a 1-byte-per-bit `Vec<bool>`.
+    /// When `ababab_localized` is `None`, runs `detect_periodic_cadence(bytes)`.
+    pub fn inspect_bytes(
+        source_id: impl Into<String>,
+        bytes: &[u8],
+        ababab_localized: Option<bool>,
+    ) -> StructuralQuarantineReport {
+        let entropy = XenoDecoder::shannon_entropy(bytes);
+        let lz77 = XenoDecoder::lz77_compression_ratio(bytes);
+        let zipf = XenoDecoder::zipf_slope(bytes);
+        let periodic = ababab_localized.unwrap_or_else(|| Self::detect_periodic_cadence(bytes));
 
         let in_intelligence_band = (1.5..=7.6).contains(&entropy) && (0.15..=0.90).contains(&lz77);
-        let passes = payload.ababab_localized && in_intelligence_band;
+        let passes = periodic && in_intelligence_band;
 
         StructuralQuarantineReport {
-            source_id: payload.source_id.clone(),
+            source_id: source_id.into(),
             shannon_entropy: entropy,
             lz77_ratio: lz77,
             zipf_slope: zipf,
-            ababab_localized: payload.ababab_localized,
+            ababab_localized: periodic,
             passes_structural_screen: passes,
         }
+    }
+
+    pub fn inspect_structure(payload: &QuarantinedPayload) -> StructuralQuarantineReport {
+        let bytes = RosettaCompiler::bits_to_bytes(&payload.raw_bits);
+        Self::inspect_bytes(&payload.source_id, &bytes, Some(payload.ababab_localized))
     }
 
     pub fn unseal_for_semantics(
@@ -762,7 +964,7 @@ pub enum NeuroLoopVerdict {
 #[derive(Debug, Clone)]
 pub struct ShamBlindedReport {
     pub session_id: String,
-    pub schedule_commitment_hash: u64,
+    pub schedule_commitment_sha256: String,
     pub total_trials: usize,
     pub active_physical_hits: usize,
     pub sham_physical_hits: usize,
@@ -776,16 +978,20 @@ pub enum NeuroLoopError {
     InvalidTrialCount,
     SessionAlreadyFull,
     SessionIncomplete { recorded: usize, required: usize },
+    InvalidScheduleFile(String),
+    EntropyUnavailable(String),
 }
 
 pub struct ShamBlindedSession {
     session_id: String,
     schedule_active: Vec<bool>,
-    schedule_commitment_hash: u64,
+    salt_hex: String,
+    schedule_commitment_sha256: String,
     observations: Vec<FieldObservationInput>,
 }
 
 impl ShamBlindedSession {
+    /// Deterministic registration for reproducible offline benchmarks and unit tests.
     pub fn register(
         session_id: impl Into<String>,
         fixed_trials: usize,
@@ -794,6 +1000,7 @@ impl ShamBlindedSession {
         if fixed_trials < 4 || !fixed_trials.is_multiple_of(2) {
             return Err(NeuroLoopError::InvalidTrialCount);
         }
+        let session_id = session_id.into();
         let mut schedule = Vec::with_capacity(fixed_trials);
         for i in 0..fixed_trials {
             schedule.push(i < fixed_trials / 2);
@@ -803,18 +1010,155 @@ impl ShamBlindedSession {
             let j = (rng.next_u64() as usize) % (i + 1);
             schedule.swap(i, j);
         }
-        let commitment = fnv1a_schedule_hash(&schedule, seed);
+        let salt_hex = format!("{seed:016x}");
+        let commitment = sha256_schedule_commitment(&session_id, &schedule, &salt_hex);
 
         Ok(Self {
-            session_id: session_id.into(),
+            session_id,
             schedule_active: schedule,
-            schedule_commitment_hash: commitment,
+            salt_hex,
+            schedule_commitment_sha256: commitment,
             observations: Vec::with_capacity(fixed_trials),
         })
     }
 
-    pub fn commitment_hash(&self) -> u64 {
-        self.schedule_commitment_hash
+    /// Pre-registers a genuinely blinded active/sham schedule using OS CSPRNG entropy.
+    pub fn register_with_os_entropy(
+        session_id: impl Into<String>,
+        fixed_trials: usize,
+    ) -> Result<Self, NeuroLoopError> {
+        if fixed_trials < 4 || !fixed_trials.is_multiple_of(2) {
+            return Err(NeuroLoopError::InvalidTrialCount);
+        }
+        let session_id = session_id.into();
+        let mut schedule = Vec::with_capacity(fixed_trials);
+        for i in 0..fixed_trials {
+            schedule.push(i < fixed_trials / 2);
+        }
+
+        let mut salt = [0u8; 32];
+        hardware::read_os_entropy(&mut salt).map_err(NeuroLoopError::EntropyUnavailable)?;
+        let mut salt_hex = String::with_capacity(64);
+        for b in salt {
+            salt_hex.push_str(&format!("{b:02x}"));
+        }
+
+        let mut rand_bytes = vec![0u8; fixed_trials * 8];
+        hardware::read_os_entropy(&mut rand_bytes).map_err(NeuroLoopError::EntropyUnavailable)?;
+        for i in (1..fixed_trials).rev() {
+            let off = i * 8;
+            let raw = u64::from_le_bytes([
+                rand_bytes[off],
+                rand_bytes[off + 1],
+                rand_bytes[off + 2],
+                rand_bytes[off + 3],
+                rand_bytes[off + 4],
+                rand_bytes[off + 5],
+                rand_bytes[off + 6],
+                rand_bytes[off + 7],
+            ]);
+            let j = (raw as usize) % (i + 1);
+            schedule.swap(i, j);
+        }
+
+        let commitment = sha256_schedule_commitment(&session_id, &schedule, &salt_hex);
+        Ok(Self {
+            session_id,
+            schedule_active: schedule,
+            salt_hex,
+            schedule_commitment_sha256: commitment,
+            observations: Vec::with_capacity(fixed_trials),
+        })
+    }
+
+    pub fn commitment_sha256(&self) -> &str {
+        &self.schedule_commitment_sha256
+    }
+
+    pub fn trial_count(&self) -> usize {
+        self.schedule_active.len()
+    }
+
+    /// Serializes the pre-registered schedule and SHA-256 commitment for later unblinding.
+    pub fn seal_to_string(&self) -> String {
+        let bits: String = self
+            .schedule_active
+            .iter()
+            .map(|&b| if b { '1' } else { '0' })
+            .collect();
+        format!(
+            "session_id={}\ntrials={}\nsalt_hex={}\ncommitment_sha256={}\nschedule={}\n",
+            self.session_id,
+            self.schedule_active.len(),
+            self.salt_hex,
+            self.schedule_commitment_sha256,
+            bits
+        )
+    }
+
+    /// Loads a previously saved schedule file and verifies its SHA-256 commitment.
+    pub fn unseal_from_string(text: &str) -> Result<Self, NeuroLoopError> {
+        let mut session_id: Option<String> = None;
+        let mut salt_hex: Option<String> = None;
+        let mut expected_commit: Option<String> = None;
+        let mut schedule: Option<Vec<bool>> = None;
+
+        for raw in text.lines() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if let Some(v) = line.strip_prefix("session_id=") {
+                session_id = Some(v.trim().to_string());
+            } else if let Some(v) = line.strip_prefix("salt_hex=") {
+                salt_hex = Some(v.trim().to_string());
+            } else if let Some(v) = line.strip_prefix("commitment_sha256=") {
+                expected_commit = Some(v.trim().to_lowercase());
+            } else if let Some(v) = line.strip_prefix("schedule=") {
+                let mut bits = Vec::new();
+                for ch in v.trim().chars() {
+                    match ch {
+                        '1' => bits.push(true),
+                        '0' => bits.push(false),
+                        _ => {
+                            return Err(NeuroLoopError::InvalidScheduleFile(
+                                "schedule must contain only 0 and 1".into(),
+                            ))
+                        }
+                    }
+                }
+                schedule = Some(bits);
+            }
+        }
+
+        let session_id = session_id
+            .ok_or_else(|| NeuroLoopError::InvalidScheduleFile("missing session_id".into()))?;
+        let salt_hex = salt_hex
+            .ok_or_else(|| NeuroLoopError::InvalidScheduleFile("missing salt_hex".into()))?;
+        let expected_commit = expected_commit.ok_or_else(|| {
+            NeuroLoopError::InvalidScheduleFile("missing commitment_sha256".into())
+        })?;
+        let schedule = schedule
+            .ok_or_else(|| NeuroLoopError::InvalidScheduleFile("missing schedule".into()))?;
+
+        if schedule.len() < 4 || !schedule.len().is_multiple_of(2) {
+            return Err(NeuroLoopError::InvalidTrialCount);
+        }
+        let actual = sha256_schedule_commitment(&session_id, &schedule, &salt_hex);
+        if actual != expected_commit {
+            return Err(NeuroLoopError::InvalidScheduleFile(format!(
+                "SHA-256 commitment mismatch (expected {expected_commit}, got {actual})"
+            )));
+        }
+
+        let cap = schedule.len();
+        Ok(Self {
+            session_id,
+            schedule_active: schedule,
+            salt_hex,
+            schedule_commitment_sha256: actual,
+            observations: Vec::with_capacity(cap),
+        })
     }
 
     pub fn record_observation(
@@ -872,7 +1216,7 @@ impl ShamBlindedSession {
 
         Ok(ShamBlindedReport {
             session_id: self.session_id.clone(),
-            schedule_commitment_hash: self.schedule_commitment_hash,
+            schedule_commitment_sha256: self.schedule_commitment_sha256.clone(),
             total_trials: self.schedule_active.len(),
             active_physical_hits: active_phys,
             sham_physical_hits: sham_phys,
@@ -883,13 +1227,17 @@ impl ShamBlindedSession {
     }
 }
 
-fn fnv1a_schedule_hash(schedule: &[bool], salt: u64) -> u64 {
-    let mut hash: u64 = 0xCBF2_9CE4_8422_2325 ^ salt;
+fn sha256_schedule_commitment(session_id: &str, schedule: &[bool], salt_hex: &str) -> String {
+    let mut msg = Vec::with_capacity(session_id.len() + salt_hex.len() + schedule.len() + 24);
+    msg.extend_from_slice(b"XENOLINK-SHAM-V2:");
+    msg.extend_from_slice(session_id.as_bytes());
+    msg.push(b':');
+    msg.extend_from_slice(salt_hex.as_bytes());
+    msg.push(b':');
     for &b in schedule {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
+        msg.push(if b { b'1' } else { b'0' });
     }
-    hash
+    sha256_hex(&msg)
 }
 
 #[cfg(test)]
@@ -919,12 +1267,34 @@ mod tests {
     }
 
     #[test]
-    fn entangled_witness_distinguishes_dat_from_pap_and_compromise() {
+    fn null_manifold_normalizes_unscaled_real_world_csv_ranges() {
+        let mut rng = SplitMix64::new(77);
+        let bg: Vec<Vec<f64>> = (0..60)
+            .map(|_| (0..8).map(|_| -120.0 + 10.0 * rng.next_f64()).collect())
+            .collect();
+        let mut vae = BetaVaeManifold::new(8, 2, 1.5, 11);
+        vae.train_on_background(&bg, 25, 0.08, 19);
+
+        let in_dist: Vec<f64> = (0..8).map(|_| -118.0 + 6.0 * rng.next_f64()).collect();
+        let out_dist: Vec<f64> = vec![-50.0, -200.0, 20.0, -190.0, 10.0, -180.0, 5.0, -170.0];
+        let s_in = vae.score_patch(&in_dist);
+        let s_out = vae.score_patch(&out_dist);
+        assert!(s_out.beta_loss > s_in.beta_loss * 2.0);
+        assert!(s_out.is_off_manifold_anomaly);
+    }
+
+    #[test]
+    fn entangled_witness_distinguishes_dat_from_pap_and_rejects_tiny_samples() {
+        let tiny = simulate_bell_trials(8, 1.0, 5);
+        let tiny_chsh = compute_chsh_witness(&tiny);
+        assert!(!tiny_chsh.bell_violated);
+
         let base_trials = simulate_bell_trials(4000, 0.98, 10);
         let active_trials = simulate_bell_trials(4000, 0.98, 11);
         let base_chsh = compute_chsh_witness(&base_trials);
         let active_chsh = compute_chsh_witness(&active_trials);
         assert!(base_chsh.bell_violated);
+        assert!(base_chsh.sigma_above_classical >= 3.0);
         assert!(base_chsh.min_entropy_bound_per_bit > 0.2);
 
         let dat_zener = vec![(200, 1.6), (2000, 1.58), (10000, 1.62)];
@@ -949,7 +1319,13 @@ mod tests {
         let frames: Vec<Vec<f64>> = (0..12)
             .map(|_| (0..32).map(|_| rng.next_normal() * 0.5).collect())
             .collect();
-        let noise_psd = vec![0.25; 32];
+        let noise_psd = estimate_noise_psd(&frames);
+        assert_eq!(noise_psd.len(), 32);
+
+        let roundtrip = unitary_idft(&unitary_dft(&frames[0]));
+        for (a, b) in frames[0].iter().zip(roundtrip.iter()) {
+            assert!((a - b).abs() < 1e-9);
+        }
 
         let agg = aggressive_spectral_subtraction(&frames, &noise_psd, 3.5, 0.01);
         let uni = unitary_phase_preserving_denoise(&frames, &noise_psd, 1.2);
@@ -976,9 +1352,16 @@ mod tests {
     }
 
     #[test]
-    fn zero_semantics_quarantine_blocks_unsealing_until_confirmed_and_quorum_met() {
+    fn zero_semantics_quarantine_blocks_unsealing_and_detects_periodicity() {
         let phrase = b"PRIME-2-3-5-7-11::ROSETTA-SEMANTIC-PAYLOAD::";
         let bytes: Vec<u8> = phrase.iter().copied().cycle().take(256).collect();
+        assert!(QuarantineVault::detect_periodic_cadence(&bytes));
+
+        let mut rng = SplitMix64::new(404);
+        let mut noise = vec![0u8; 256];
+        rng.fill_bytes(&mut noise);
+        assert!(!QuarantineVault::detect_periodic_cadence(&noise));
+
         let payload =
             QuarantinedPayload::seal("SOI-Q-1", RosettaCompiler::bytes_to_bits(&bytes), true);
 
@@ -1011,8 +1394,15 @@ mod tests {
     }
 
     #[test]
-    fn sham_blinded_neuro_loop_detects_expectation_bias_under_flare_sham() {
-        let mut session = ShamBlindedSession::register("FIELD-SHAM-01", 6, 55).unwrap();
+    fn sham_blinded_neuro_loop_seals_verifies_and_detects_expectation_bias() {
+        let orig = ShamBlindedSession::register("FIELD-SHAM-01", 6, 55).unwrap();
+        let sealed = orig.seal_to_string();
+        let mut session = ShamBlindedSession::unseal_from_string(&sealed).unwrap();
+        assert_eq!(session.commitment_sha256(), orig.commitment_sha256());
+
+        let tampered = sealed.replace("schedule=", "schedule=0");
+        assert!(ShamBlindedSession::unseal_from_string(&tampered).is_err());
+
         for i in 0..6 {
             session
                 .record_observation(FieldObservationInput {

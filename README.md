@@ -5,7 +5,7 @@
 
 # XenoLink Observatory
 
-**XenoLink Observatory** is a local-first space-weather monitor and signal-testing workbench for Windows, Linux, and CLI. It polls six live NOAA/NASA solar and geomagnetic feeds, connects directly to `rtl_tcp` SDRs and `dump1090` ADS-B receivers, samples OS or hardware entropy devices, and runs deterministic RFI-veto, triangulation, and spectral-anomaly checks on real I/Q, HDF5 filterbank, and CSV datasets. Optional synthetic benchmarks are included strictly for offline verification (`--simulate` / `demo`).
+**XenoLink Observatory** (v0.6.0) is a zero-dependency, local-first space-weather monitor and signal-testing workbench for Windows, Linux, and CLI. It polls six live NOAA/NASA solar and geomagnetic feeds, connects directly to `rtl_tcp` SDRs and `dump1090` ADS-B receivers, samples OS or hardware entropy devices, executes untrusted SKI/Rosetta payloads inside an OS-confined worker process, and runs deterministic RFI-veto, 3D triangulation, and spectral-anomaly checks on real I/Q, HDF5 filterbank, and CSV datasets. Optional synthetic benchmarks are strictly separated behind explicit `--simulate` / `demo` flags and dedicated GUI buttons.
 
 [**Download XenoLink.exe for Windows x64**](https://github.com/Tralalerotralala-png/XenoLink-Observatory/releases/latest/download/XenoLink.exe) · [**Download Linux x86_64 (.tar.gz)**](https://github.com/Tralalerotralala-png/XenoLink-Observatory/releases/latest/download/xenolink-linux-x86_64.tar.gz) · [Release notes & checksums](https://github.com/Tralalerotralala-png/XenoLink-Observatory/releases/latest) · [Build from source](docs/build.md)
 
@@ -15,22 +15,22 @@
 
 ## What Each Tool Does
 
-Every panel in the desktop app includes an inline `(?)` hover tooltip matching this table:
+Every panel, Operations Deck button, live telemetry card, and run button in the desktop app includes a hover tooltip explaining what it does and whether it uses live data, hardware/files, or an offline test — and every completed run appends a **Plain-English Summary (What This Means)** explaining the numbers in everyday terms.
 
 | Panel / Tool | Mode | What It Does & What It Achieves |
 | :--- | :--- | :--- |
 | **Geoscape** | Live / Ref | Status globe & live telemetry overview. Shows active NOAA/NASA space-weather endpoints (`SWPC`, `SDO`), recent run status, and passive observatory reference pins (no decorative radio links). |
 | **Solar monitor** | Live | Live 6-feed NOAA/NASA poller. Logs GOES X-rays, SDO 171 A imagery, Kp index, proton flux, and DSCOVR magnetometer data to local JSONL with SHA-256 deduplication. |
-| **Filterbank HDF5** (`voyager`) | Real DSP | Decodes any Blimpy/TurboSETI `.h5` waterfall file to measure narrowband Doppler drift, or downloads the SHA-256 verified Berkeley Voyager 1 calibration fixture (`-0.37411 Hz/s`). |
-| **SETI scan** | Hardware / File | Narrowband RF candidate & RFI filter. Connects to an `rtl_tcp` SDR, reads raw `cu8` I/Q files (with optional `--off-source-iq` RFI veto), or ingests hit CSVs to detect drifting peaks via radix-2 FFT and veto local interference. |
-| **Field watch** | Hardware / File | Multi-sensor anomaly & aircraft veto. Queries a local `dump1090` ADS-B receiver and fuses CSV sensor telemetry to rule out passing aircraft or environmental spikes (CO) before flagging events. |
-| **Entropy trials** | Hardware / OS | Live randomness & bias testing. Samples OS CSPRNG (`BCryptGenRandom` / `/dev/urandom`), CPU timing jitter, or a hardware RNG device file to test for statistical bias across paired trials. |
-| **Sandbox** | File / TCP | Payload & optical link harness. Runs deterministic SKI combinator payloads or tests a raw TCP optical stream under strict step/memory limits (logical test harness, not an OS sandbox). |
-| **Null manifold** | CSV / Offline | Spectral background anomaly scorer. Trains a lightweight beta-VAE on baseline CSV matrices to flag signals whose reconstruction error exceeds calibrated background noise. |
-| **Bell witness** | CSV / Offline | Correlation & CHSH inequality checker. Computes the Bell-CHSH S statistic from a trials CSV to test whether paired measurement records violate classical correlation bounds. |
-| **Resolution veto** | CSV / Offline | Blended-source & phase-preserving denoiser. Applies unitary denoising and cross-matches high-resolution catalog CSVs to reject false anomalies caused by overlapping background sources. |
-| **Quarantine** | File / Offline | Zero-semantics file complexity screen. Measures Shannon entropy, LZ77 compressibility, Zipf slope, and periodicity on any local file without executing or parsing its contents. |
-| **Neuro loop** | CSV / Offline | Blinded protocol evaluator. Scores sham-blinded observation telemetry CSVs to test whether active epochs separate statistically from control epochs. |
+| **Filterbank HDF5** (`voyager`) | Real DSP | Decodes any Blimpy/TurboSETI `.h5` waterfall file with multi-peak de-drifting track search, or downloads the SHA-256 verified Berkeley Voyager 1 calibration fixture (`-0.37411 Hz/s`). |
+| **SETI scan** | Hardware / File | Narrowband RF candidate & RFI filter. Connects to an `rtl_tcp` SDR or reads raw `cu8` I/Q files (up to 262,144-pt multi-slice waterfall FFT with DC removal, sub-bin parabolic peak interpolation, OLS Doppler drift, and optional `--off-source-iq` RFI veto). |
+| **Field watch** | Hardware / File | Multi-sensor anomaly & 3D ADS-B sightline veto. Queries a local `dump1090` ADS-B receiver, matches aircraft tracks against sensor sightlines in local ENU coordinates, and runs sliding-window multi-modality coincidence fusion. |
+| **Entropy trials** | Hardware / OS | Live randomness & bias testing. Defaults to live OS CSPRNG (`BCryptGenRandom` / `/dev/urandom`), with pure monotonic CPU timing jitter (Von Neumann debiased) and persistent hardware RNG device file modes. |
+| **Sandbox** (`AegisVm`) | Isolated Worker / TCP | Executes untrusted SKI combinator and `ContactPacket` bitstreams inside an OS-confined child process (`xenolink --aegis-worker` with Linux `setrlimit`/`PR_SET_NO_NEW_PRIVS`/network-namespace unshare or Windows Job Object memory/process caps, arena allocation, and parent kill timeout). Enforces SHA-256 Shamir quorum (`--provision-shares` / `--shares-file`) before optical TCP transmission. |
+| **Null manifold** | CSV / Offline | Spectral background anomaly scorer. Trains a min-max normalized β-VAE on arbitrary-scale baseline CSV matrices to flag off-manifold candidates. |
+| **Bell witness** | CSV / Offline | Correlation & CHSH inequality checker. Computes the Bell-CHSH $S$ statistic, binomial standard error, and $\sigma$ above the classical bound ($S > 2$ at $\ge 3\sigma$ with $\ge 10$ trials per basis pair). |
+| **Resolution veto** | CSV / Offline | Blended-source & phase-preserving denoiser. Uses radix-2 unitary FFT/IFFT with empirical median noise PSD and cross-matches high-resolution catalog CSVs against explicit candidate coordinates. |
+| **Quarantine** | File / Offline | Zero-semantics streaming file complexity screen. Measures Shannon entropy, LZ77 compressibility, Zipf slope, and lag-autocorrelation periodicity directly on raw bytes without executing or parsing contents. |
+| **Neuro loop** | Two-Phase Blinded CSV | True two-phase sham-blinded protocol: `--register` generates an OS-CSPRNG schedule sealed with SHA-256 before data collection; `--unblind` verifies the commitment and scores the observations CSV. |
 | **Sim suite** (`demo`) | Offline Only | Regression self-test. Runs all 9 synthetic benchmarks to verify the math pipeline end-to-end without hardware. Outputs are synthetic and never represent live detections. |
 
 ## Live Space-Weather Feeds
@@ -40,8 +40,8 @@ Every panel in the desktop app includes an inline `(?)` hover tooltip matching t
 | **GOES primary & secondary X-rays** | [NOAA SWPC](https://services.swpc.noaa.gov/json/goes/primary/xrays-6-hour.json) 0.1–0.8 nm X-ray flux (W/m²) |
 | **SDO AIA 171 Å** | [NASA SDO](https://sdo.gsfc.nasa.gov/assets/img/latest/latest_512_0171.jpg) latest 512 × 512 extreme-UV solar frame (SHA-256 deduplicated) |
 | **Planetary Kp index** | [NOAA SWPC](https://services.swpc.noaa.gov/products/noaa-planetary-k-index.json) geomagnetic storm index (0–9) |
-| **Integral protons (>=10 MeV)** | [NOAA SWPC](https://services.swpc.noaa.gov/json/goes/primary/integral-protons-1-day.json) GOES solar radiation storm flux |
-| **RTSW Magnetometer (`Bt`/`Bz`)** | [NOAA SWPC](https://services.swpc.noaa.gov/json/rtsw/rtsw_mag_1m.json) DSCOVR/ACE interplanetary magnetic field |
+| **Integral protons (>=10 MeV)** | [NOAA SWPC](https://services.swpc.nasa.gov/json/goes/primary/integral-protons-1-day.json) GOES solar radiation storm flux |
+| **RTSW Magnetometer (`Bt`/`Bz`)** | [NOAA SWPC](https://services.swpc.nasa.gov/json/rtsw/rtsw_mag_1m.json) DSCOVR/ACE interplanetary magnetic field |
 
 ## Quick Start (Windows, Linux & CLI)
 
@@ -49,10 +49,14 @@ Every panel in the desktop app includes an inline `(?)` hover tooltip matching t
 - **Linux x86_64:** Extract `xenolink-linux-x86_64.tar.gz` (`tar -xzf xenolink-linux-x86_64.tar.gz`). Run `./xenolink-linux-x86_64/xenolink help` for the standalone CLI, or install `python3-tk`, `pillow`, and `psutil` to launch `./xenolink-linux-x86_64/xenolink gui`.
 - **CLI usage:** Bare `xenolink` prints help. Real hardware/file inputs are required by default; pass `--simulate` (or run `xenolink demo`) explicitly for offline synthetic benchmarks:
   - `xenolink live 60`
-  - `xenolink seti-scan --rtl-tcp 127.0.0.1:1234 --freq-mhz 1420.405751`
-  - `xenolink seti-scan --iq-file on.cu8 --off-source-iq off.cu8`
-  - `xenolink field-watch --adsb-addr 127.0.0.1:8080 --telemetry-csv sensors.csv`
-  - `xenolink entropy-epoch --trials 200 --mode os`
+  - `xenolink seti-scan --rtl-tcp 127.0.0.1:1234 --freq-mhz 1420.405751 --fft-size 65536 --slices 8`
+  - `xenolink seti-scan --iq-file on.cu8 --off-source-iq off.cu8 --fft-size 65536`
+  - `xenolink field-watch --adsb-addr 127.0.0.1:8080 --station-lat 20.67 --station-lon -101.35 --telemetry-csv sensors.csv`
+  - `xenolink entropy-epoch --trials 200 --epochs 5 --mode os`
+  - `xenolink sandbox-test --bits-file candidate.bin`
+  - `xenolink sandbox-test --provision-shares custodian_shares.txt --threshold 3 --total 5`
+  - `xenolink neuro-loop --register --trials 20 --out schedule.txt`
+  - `xenolink neuro-loop --unblind --schedule schedule.txt --obs-csv field_obs.csv`
   - `xenolink voyager my_observation.h5` (or omit filename to run the SHA-256 verified Voyager 1 calibration fixture)
 
 ## Privacy & Troubleshooting

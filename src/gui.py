@@ -149,7 +149,7 @@ TOOLS = {
     ),
     "sandbox-test": (
         "Sandbox",
-        "Execute custom SKI payload bits or optional optical TCP link, or run the built-in logical limit & approval-gate benchmark (--simulate).",
+        "Execute untrusted SKI/Rosetta payloads inside an OS-confined worker process (rlimit/Job Object), transmit over optical TCP with Shamir share quorum, or run the offline benchmark.",
     ),
     "null-manifold": (
         "Null manifold",
@@ -254,7 +254,7 @@ TOOL_HELP = {
     "seti-scan": "Narrowband RF candidate & RFI filter.\n\nConnects to an rtl_tcp SDR, reads raw cu8 I/Q files (with optional off-source I/Q RFI veto), or ingests hit CSVs to detect drifting peaks via radix-2 FFT and veto local interference.",
     "field-watch": "Multi-sensor anomaly & aircraft veto.\n\nQueries a local dump1090 ADS-B receiver and fuses CSV sensor telemetry to rule out passing aircraft or environmental spikes (CO) before flagging events.",
     "entropy-epoch": "Live randomness & bias testing.\n\nSamples OS CSPRNG (BCryptGenRandom / /dev/urandom), CPU timing jitter, or a hardware RNG device file to test for statistical bias across paired trials.",
-    "sandbox-test": "Payload & optical link harness.\n\nRuns deterministic SKI combinator payloads or tests a raw TCP optical stream under strict step/memory limits (logical test harness, not an OS sandbox).",
+    "sandbox-test": "OS-isolated payload VM & optical link.\n\nExecutes untrusted SKI/Rosetta payloads inside a confined child worker (Linux rlimit/no_new_privs/netns, Windows Job Object) and enforces Shamir quorum for optical TCP.",
     "null-manifold": "Spectral background anomaly scorer.\n\nTrains a lightweight beta-VAE on baseline CSV matrices to flag signals whose reconstruction error exceeds calibrated background noise.",
     "entangled-litmus": "Correlation & CHSH inequality checker.\n\nComputes the Bell-CHSH S statistic from a trials CSV to test whether paired measurement records violate classical correlation bounds.",
     "unitary-veto": "Blended-source & phase-preserving denoiser.\n\nApplies unitary denoising and cross-matches high-resolution catalog CSVs to reject false anomalies caused by overlapping background sources.",
@@ -440,6 +440,372 @@ def box(parent, bg=PANEL, border=None, **kwargs):
     return tk.Frame(parent, bg=bg, **kwargs)
 
 
+def explain_result(key, raw_output, is_live=False, rc=0):
+    """Return a concise, plain-English interpretation of what a tool run found."""
+    src_note = (
+        "REAL / LIVE DATA — computed from your hardware, files, OS entropy, or live feeds."
+        if is_live
+        else "OFFLINE SELF-TEST (SIMULATION) — synthetic data used only to verify the software math (not a real detection)."
+    )
+    if rc != 0:
+        err_line = next(
+            (ln.strip() for ln in raw_output.splitlines() if "Error:" in ln or "ERROR" in ln or "Failed" in ln),
+            "The command exited with an error before completing.",
+        )
+        return (
+            f"\n{'─' * 62}\n"
+            f"PLAIN-ENGLISH SUMMARY (WHAT THIS MEANS)\n"
+            f"• Source: {src_note}\n"
+            f"• Status: Could not finish ({err_line[:160]}).\n"
+            f"• Next step: Double-check your selected file, address, or input values and try again.\n"
+        )
+
+    lines = [f"• Source: {src_note}"]
+    t = raw_output
+
+    if key == "voyager":
+        m_dr = re.search(r"drift\s*([+-]?[\d.]+)\s*Hz/s", t, re.I)
+        m_res = re.search(r"max residual\s*([\d.]+)\s*Hz", t, re.I)
+        is_cal = "Voyager 1 calibration fixture" in t
+        if m_dr:
+            drift = float(m_dr.group(1))
+            lines.append(
+                f"• Finding: Tracked a steady narrowband radio carrier drifting at {drift:+.4f} Hz/s"
+                + (f" (max wobble {m_res.group(1)} Hz)." if m_res else ".")
+            )
+            lines.append(
+                "• Meaning: "
+                + (
+                    "That matches the known reference recording from NASA's Voyager 1 probe — this confirms your signal-tracking pipeline is working accurately (it is a calibration file, not a new discovery)."
+                    if is_cal
+                    else "A tight residual means one consistent transmitter is slowly shifting pitch due to motion between Earth and the source (Doppler shift), like a passing siren. Next step: compare against an off-target recording to rule out local interference."
+                )
+            )
+        else:
+            lines.append("• Meaning: Finished reading the radio waterfall file. See the line above for frequency and drift measurements.")
+
+    elif key == "seti-scan":
+        promoted = len(re.findall(r"PromotedSignalOfInterest", t))
+        vetoed = len(re.findall(r"Rejected\w+", t))
+        m_peaks = re.search(r"->\s*(\d+)\s*peak\(s\)", t)
+        if m_peaks:
+            lines.append(f"• Finding: Found {m_peaks.group(1)} sharp radio spike(s) standing out above background noise ({promoted} passed all filters, {vetoed} rejected).")
+        else:
+            lines.append(f"• Finding: {promoted} signal(s) passed every interference filter; {vetoed} were rejected as likely noise or local radio interference.")
+        if promoted > 0 and is_live:
+            lines.append("• Meaning: One or more peaks stayed narrow, drifted slowly, and weren't matched to your off-source interference scan. Treat this as a candidate for independent follow-up — not confirmation.")
+        elif promoted > 0:
+            lines.append("• Meaning: In this synthetic test, the filter correctly kept the fake test signal and threw out the interference lookalike. This proves the filter logic works.")
+        else:
+            lines.append("• Meaning: No unusual sky candidates survived the checks. Everything looked like normal noise, stationary local electronics, or known interference.")
+
+    elif key == "field-watch":
+        m_sig = re.search(r"MultiSensorFusion:\s*(\w+)\s*\(([\d.]+)", t)
+        if "BackgroundOrVetoed" in t:
+            why = "an aircraft transponder (ADS-B) or elevated carbon monoxide (CO >= 9 ppm)" if ("ADS-B" in t or "carbon monoxide" in t.lower()) else "weak/uncorrelated sensor readings"
+            lines.append(f"• Finding: Event vetoed / classified as background ({why}).")
+            lines.append("• Meaning: Nothing unusual here — the system ruled out an ordinary explanation before raising an alarm.")
+        elif m_sig and m_sig.group(1) == "ScientificAnomaly5Sigma":
+            lines.append(f"• Finding: Multiple independent sensors spiked at the exact same moment ({m_sig.group(2)}σ combined strength).")
+            lines.append("• Meaning: 5σ means less than a 1-in-3.5-million chance of random coincidence in normal noise. Check environmental notes and cross-check with nearby stations before drawing conclusions.")
+        elif m_sig:
+            lines.append(f"• Finding: Result tier is {m_sig.group(1)} ({m_sig.group(2)}σ).")
+            lines.append("• Meaning: Mild or single-sensor blip — interesting to log, but not strong enough on its own to call an anomaly.")
+        elif "ADS-B" in t:
+            lines.append("• Finding: Polled the live local aircraft receiver (dump1090).")
+            lines.append("• Meaning: Now XenoLink knows which planes are overhead so it won't mistake them for unexplained sky events.")
+
+    elif key == "entropy-epoch":
+        m_z = re.search(r"Corr Z:\s*([+-]?[\d.]+)", t)
+        m_ctrl = re.search(r"Control Z:\s*([+-]?[\d.]+)", t)
+        sig = ">=5σ: true" in t.lower() or ">=5σ: true" in t
+        if m_z:
+            z = float(m_z.group(1))
+            cz = float(m_ctrl.group(1)) if m_ctrl else 0.0
+            lines.append(f"• Finding: Active Z-score = {z:+.2f} | Control Z-score = {cz:+.2f} | 5σ anomaly = {'YES' if sig else 'NO'}.")
+            lines.append(
+                "• Meaning: Think of Z-score like coin-flip luck. Between -2 and +2 is completely normal randomness; 5+ is wildly unlikely by chance. "
+                + ("This run crossed 5σ while the control stayed quiet — double-check hardware cabling/temperature and repeat with a fresh pre-registered run." if sig else "Your random source behaved normally with no statistically significant bias.")
+            )
+
+    elif key == "sandbox-test":
+        m_iso = re.search(r"isolation=([^\s\)]+)", t)
+        iso_txt = m_iso.group(1) if m_iso else "unknown"
+        if "provisioned" in t.lower():
+            lines.append("• Finding: Generated real 3-of-5 Shamir custodian shares using your OS cryptographic RNG.")
+            lines.append("• Meaning: No single person can unlock transmission alone — any 3 shares must agree mathematically (verified by SHA-256). Hand each share to a separate trusted person and delete the master file.")
+        elif "Hostile Omega bomb" in t and "execution terminated" in t:
+            lines.append(f"• Finding: A benign logic program ran cleanly AND an infinite-loop attack ('Omega bomb') was forcibly halted inside {iso_txt}.")
+            lines.append("• Meaning: Aegis really ran untrusted payloads inside a separate locked-down OS worker process (with memory, CPU, process-spawn, and UI limits) so malicious logic could not freeze or escape into XenoLink.")
+        elif "Rejected" in t or "halted" in t.lower():
+            lines.append(f"• Finding: The payload was stopped or rejected by the isolated sandbox ({iso_txt}).")
+            lines.append("• Meaning: Safety limits worked — either the input wasn't valid SKI/Rosetta code or it tried to use too much memory, steps, or nesting depth.")
+        elif "Transmitted" in t:
+            lines.append("• Finding: Quorum check passed and data was sent over the optical TCP link.")
+            lines.append("• Meaning: At least the required number of valid custodian shares matched the SHA-256 lock, so transmission was authorized.")
+        else:
+            lines.append(f"• Finding: Payload executed inside isolated worker ({iso_txt}).")
+            lines.append("• Meaning: The logic reduced cleanly within strict step, memory, and time caps without touching the main app.")
+
+    elif key == "null-manifold":
+        anoms = len(re.findall(r"anomaly=true", t, re.I))
+        lines.append(f"• Finding: Scored data against the learned baseline; flagged {anoms} off-manifold outlier(s).")
+        lines.append(
+            "• Meaning: The model learns what 'normal background noise' looks like. A low score means it blends into normal noise; a high score flagged as 'anomaly=true' means the pattern looks genuinely different from the baseline you provided."
+        )
+
+    elif key == "entangled-litmus":
+        m_s = re.search(r"S=([\d.]+)", t)
+        viol = "bell_violated=true" in t.lower() or "violated=true" in t.lower()
+        if m_s:
+            s = float(m_s.group(1))
+            lines.append(f"• Finding: Bell-CHSH S = {s:.3f} (classical physics max is 2.000) | Violated = {'YES' if viol else 'NO'}.")
+            lines.append(
+                "• Meaning: Standard everyday randomness can never reliably beat S = 2.0. "
+                + ("Scoring significantly above 2.0 confirms quantum-style correlations (strong enough for device-independent randomness)." if viol else "Staying at or below 2.0 means the file shows ordinary classical correlation or too few trials.")
+            )
+        if "DatSelectionSupported" in t:
+            lines.append("• Takeaway (DAT vs PAP): Case A stays flat as sample size grows (consistent with sorting/selection, not a physical force); Case B grows linearly (consistent with an actual physical disturbance).")
+
+    elif key == "unitary-veto":
+        m_agg = re.search(r"Aggressive.*?([\d.]+)", t)
+        m_uni = re.search(r"Unitary.*?([\d.]+)", t)
+        veto = "VetoedPsfBlendBackgroundSource" in t
+        if m_agg and m_uni:
+            lines.append(f"• Finding: Denoiser distortion ('musical noise') — aggressive: {m_agg.group(1)} vs unitary: {m_uni.group(1)}.")
+        if veto:
+            lines.append("• Meaning: A blurry telescope detection overlapped a sharper known background source — so XenoLink correctly flagged it as a likely blend/mirage instead of a new object.")
+        else:
+            lines.append("• Meaning: Lower musical-noise scores mean fewer fake 'chirps' created by cleaning up noise. Surviving the catalog cross-check means no nearby sharp background source explains the spot.")
+
+    elif key == "quarantine-test":
+        m_h = re.search(r"H=([\d.]+)", t)
+        m_lz = re.search(r"LZ77=([\d.]+)", t)
+        passed = "pass=true" in t.lower()
+        if m_h and m_lz:
+            lines.append(f"• Finding: Entropy H={m_h.group(1)} bits/byte (max 8.0) | Compressibility LZ77={m_lz.group(1)} | Structured pass = {'YES' if passed else 'NO'}.")
+        lines.append(
+            "• Meaning: Without opening or running the file, XenoLink checks if it looks like flat noise, pure repetition, or structured information. "
+            + ("It landed in the structured band (like language, code, or telemetry) — worth inspecting safely inside Aegis." if passed else "It looked like random noise, encrypted data, or simple repetition rather than structured symbolic content.")
+        )
+
+    elif key == "neuro-loop":
+        if "PRE-REGISTERED SCHEDULE" in t:
+            lines.append("• Finding: Created a tamper-evident blinded trial schedule locked with a SHA-256 fingerprint.")
+            lines.append("• Meaning: Keep the schedule secret while logging field observations; later unblinding proves nobody changed the schedule after seeing the results.")
+        elif "ExpectationBiasOrSatelliteFlareDominated" in t:
+            lines.append("• Finding: Reports clustered during sham (decoy) trials or known satellite/aircraft flares.")
+            lines.append("• Meaning: Expectation bias or ordinary sky traffic explains what was reported — no physical anomaly link showed up.")
+        elif "ActiveCoherencePhysicalCorrelationCandidate" in t:
+            lines.append("• Finding: Verified physical sensor hits occurred more often during real active trials than decoy trials.")
+            lines.append("• Meaning: Interesting correlation candidate — repeat with a brand-new pre-registered blinded schedule to confirm it isn't a fluke.")
+        else:
+            lines.append("• Meaning: No significant difference showed up between active and decoy (sham) trials.")
+
+    elif key == "demo":
+        ok_aegis = "Hostile Omega bomb ->" in t and "execution terminated" in t
+        lines.append(
+            "• Finding: All 9 internal checks ran end-to-end (SETI filter, sensor fusion, entropy stats, "
+            + ("OS-isolated Aegis VM halting the Omega bomb" if ok_aegis else "Aegis sandbox")
+            + ", β-VAE, Bell-CHSH, unitary denoiser, quarantine, and blinded neuro-loop)."
+        )
+        lines.append("• Meaning: Everything passed using synthetic test inputs. This confirms XenoLink's math and safety locks work — it is NOT a real space or sensor detection.")
+
+    if len(lines) == 1:
+        lines.append("• Meaning: Run finished cleanly. Review the detailed readings above.")
+
+    return (
+        f"\n{'─' * 62}\n"
+        f"PLAIN-ENGLISH SUMMARY (WHAT THIS MEANS)\n"
+        + "\n".join(lines)
+        + "\n"
+    )
+
+
+class HoverTip:
+    """Reusable delayed hover tooltip for any Tk widget (buttons, cards, controls)."""
+
+    def __init__(self, widget, title, body, badge=None, delay_ms=180):
+        self.widget = widget
+        self.title = title
+        self.body = body
+        self.badge = badge
+        self.delay_ms = delay_ms
+        self.tip = None
+        self._after_id = None
+        widget.bind("<Enter>", self._schedule, add="+")
+        widget.bind("<Leave>", self._hide, add="+")
+        widget.bind("<ButtonPress>", self._hide, add="+")
+        widget.bind("<Destroy>", self._hide, add="+")
+
+    def _schedule(self, _evt=None):
+        self._cancel()
+        self._after_id = self.widget.after(self.delay_ms, self._show)
+
+    def _cancel(self):
+        if self._after_id is not None:
+            try:
+                self.widget.after_cancel(self._after_id)
+            except tk.TclError:
+                pass
+            self._after_id = None
+
+    def _show(self, _evt=None):
+        self._cancel()
+        if self.tip or not (self.title or self.body):
+            return
+        try:
+            tw = tk.Toplevel(self.widget)
+            tw.wm_overrideredirect(True)
+            try:
+                tw.wm_attributes("-topmost", True)
+            except tk.TclError:
+                pass
+            frame = tk.Frame(tw, bg=LINE_HI, padx=1, pady=1)
+            frame.pack()
+            inner = tk.Frame(frame, bg="#0b1118", padx=10, pady=8)
+            inner.pack()
+            if self.title or self.badge:
+                top = tk.Frame(inner, bg="#0b1118")
+                top.pack(fill="x", pady=(0, 3))
+                if self.title:
+                    tk.Label(
+                        top,
+                        text=self.title,
+                        bg="#0b1118",
+                        fg=GOLD,
+                        font=(MONO, 8, "bold"),
+                        anchor="w",
+                    ).pack(side="left")
+                if self.badge:
+                    b_col = MINT if "LIVE" in self.badge else (CYAN if "FILE" in self.badge or "HARDWARE" in self.badge or "ISOLATED" in self.badge else GOLD)
+                    tk.Label(
+                        top,
+                        text=f"  [{self.badge}]",
+                        bg="#0b1118",
+                        fg=b_col,
+                        font=(MONO, 7, "bold"),
+                        anchor="e",
+                    ).pack(side="right", padx=(8, 0))
+            tk.Label(
+                inner,
+                text=self.body,
+                justify="left",
+                wraplength=310,
+                bg="#0b1118",
+                fg=INK,
+                bd=0,
+                font=(FONT, 8),
+                anchor="w",
+            ).pack(anchor="w")
+            tw.update_idletasks()
+            tip_w, tip_h = tw.winfo_reqwidth(), tw.winfo_reqheight()
+            scr_w, scr_h = self.widget.winfo_screenwidth(), self.widget.winfo_screenheight()
+            x = self.widget.winfo_rootx() + 12
+            y = self.widget.winfo_rooty() - tip_h - 6
+            if y < 8:
+                y = self.widget.winfo_rooty() + self.widget.winfo_height() + 6
+            if x + tip_w > scr_w - 8:
+                x = max(8, scr_w - tip_w - 8)
+            if y + tip_h > scr_h - 8:
+                y = max(8, scr_h - tip_h - 8)
+            tw.wm_geometry(f"+{x}+{y}")
+            self.tip = tw
+        except tk.TclError:
+            self.tip = None
+
+    def _hide(self, _evt=None):
+        self._cancel()
+        if self.tip:
+            try:
+                self.tip.destroy()
+            except tk.TclError:
+                pass
+            self.tip = None
+
+
+QUICK_ACTION_HELP = {
+    "voyager": (
+        "Filterbank HDF5 / Voyager 1",
+        "Downloads & verifies NASA's real Voyager 1 calibration recording (SHA-256 checked) and tracks its -0.37411 Hz/s radio drift to confirm your DSP pipeline works accurately.",
+        "LIVE / ARCHIVE",
+    ),
+    "entropy-os": (
+        "OS Randomness Test",
+        "Samples live cryptographic randomness directly from your OS (BCryptGenRandom on Windows, /dev/urandom on Linux) and checks for bias with Z-scores.",
+        "LIVE",
+    ),
+    "entropy-jitter": (
+        "CPU Timing Jitter Test",
+        "Measures tiny nanosecond timing variations in your own CPU clock (Von Neumann debiased, zero fake PRNG mixing) and scores randomness vs. chance.",
+        "LIVE HARDWARE",
+    ),
+    "open-live": (
+        "Solar & Space-Weather View",
+        "Opens the live 6-feed NOAA/NASA dashboard showing the latest Sun EUV image (SDO 171 Å), X-ray flares, geomagnetic Kp storm index, protons, and solar wind IMF.",
+        "LIVE FEEDS",
+    ),
+    "demo": (
+        "Full Offline Self-Test Suite",
+        "Runs all 9 math, RFI-filter, sensor-fusion, and OS-isolated Aegis sandbox tests using synthetic data so you can verify everything works without extra hardware.",
+        "SIMULATION",
+    ),
+    "seti-scan": (
+        "SETI Narrowband Radio Lab",
+        "Opens the radio scanner lab where you can connect an rtl_tcp SDR dongle, load recorded I/Q files (with off-source RFI cancellation), or test hit CSVs.",
+        "HARDWARE / FILE",
+    ),
+    "field-watch": (
+        "Field Sensor & ADS-B Lab",
+        "Opens the multi-sensor coincidence lab to check live local aircraft (dump1090), fuse sensor CSV logs, and rule out planes or CO before flagging events.",
+        "HARDWARE / FILE",
+    ),
+    "null-manifold": (
+        "Null Manifold Anomaly Scorer",
+        "Opens the β-VAE background-noise learner. Give it a baseline CSV of normal readings and a candidate CSV to see which patterns stand out unusually far.",
+        "FILE / LAB",
+    ),
+    "sandbox-test": (
+        "Aegis OS-Isolated VM",
+        "Opens the locked-down child-process worker (Linux rlimit/no_new_privs/netns or Windows Job Object + ACG + UI lock) for running untrusted SKI/Rosetta payloads & Shamir optical links.",
+        "ISOLATED VM",
+    ),
+    "quarantine-test": (
+        "Zero-Semantics Quarantine",
+        "Opens the file inspector that measures entropy, compressibility, Zipf slope, and periodicity on raw bytes WITHOUT executing or parsing the file.",
+        "FILE / LAB",
+    ),
+}
+
+INTEL_CARD_HELP = {
+    "XRAY": (
+        "Solar X-Ray Flare Class",
+        "Live 0.1–0.8 nm X-ray flux from NOAA GOES satellites. Scale: A (quiet), B (low), C (minor flare — alert threshold), M (moderate), X (major radio-blackout flare).",
+        "LIVE FEED",
+    ),
+    "KP": (
+        "Geomagnetic Storm Index (Kp)",
+        "Planetary magnetic disturbance from 0 (calm) to 9 (extreme storm). Kp 5+ (G1 storm) triggers auroras at lower latitudes and GPS/radio disturbance alerts.",
+        "LIVE FEED",
+    ),
+    "PROTON": (
+        "Solar Radiation Protons (>=10 MeV)",
+        "High-energy solar proton flux in pfu. Values >=10 pfu (NOAA S1 radiation storm) trigger alerts for polar radio and satellite exposure.",
+        "LIVE FEED",
+    ),
+    "IMF": (
+        "Solar Wind Magnetic Field (Bt / Bz)",
+        "Total field strength (Bt) and north-south tilt (Bz) in nT at L1 (DSCOVR/ACE). Strong Bt (>=15 nT) or southward Bz (<=-10 nT) fuels geomagnetic storms.",
+        "LIVE FEED",
+    ),
+    "WATCH": (
+        "Background Monitor Status",
+        "Shows whether the 6-feed NOAA/NASA poller is currently running (ACTIVE), finished (COMPLETE), or waiting to be started (IDLE).",
+        "STATUS",
+    ),
+}
+
+
 def output(parent, height=3):
     wrap = box(parent, PANEL, border=LINE)
     wrap.pack(fill="both", expand=True)
@@ -465,12 +831,18 @@ def output(parent, height=3):
     area.tag_config("warn", foreground=GOLD)
     area.tag_config("alert", foreground=RED, font=(MONO, 9, "bold"))
     area.tag_config("dim", foreground=DIM)
+    area.tag_config("explain", foreground="#b7f0ff", font=(FONT, 9))
+    area.tag_config("explain_hdr", foreground=GOLD, font=(MONO, 9, "bold"))
     area.pack(fill="both", expand=True)
     bar.config(command=area.yview)
     return area
 
 
 def _tag_for_line(line):
+    if line.startswith("PLAIN-ENGLISH SUMMARY"):
+        return "explain_hdr"
+    if line.startswith("• ") or line.startswith("─"):
+        return "explain"
     u = line.upper()
     if any(k in u for k in ("HOSTILE", "BLOCKED", "FAILED", "ERROR", "OMEGA BOMB", "VETO", "ANOMALY DETECTED")):
         return "alert"
@@ -642,6 +1014,7 @@ class App:
 
         self.folder = self.sig = self.worker = self.monitor = self.photo_key = None
         self.rows, self.workers, self.nav, self.help_badges, self.results = [], [], {}, {}, {}
+        self.quick_tips, self.ui_tips = {}, []
         self.events = queue.Queue()
         self.stream_events = queue.Queue()
         self.busy = None
@@ -747,6 +1120,7 @@ class App:
                 badge = HelpBadge(nav_row, TOOL_HELP[key], bg=PANEL)
                 badge.pack(side="right", padx=(2, 6))
                 self.help_badges[key] = badge
+                self.ui_tips.append(HoverTip(b, title, TOOL_HELP[key]))
             self.nav[key] = b
 
         self.pulse = label(rail, "● STANDBY", 8, CYAN, True, mono=True)
@@ -839,6 +1213,7 @@ class App:
         self.rot_btn = button(gbar, "AUTO-ROTATE: ON", self.toggle_rotate)
         self.rot_btn.config(padx=8, pady=2, font=(MONO, 8, "bold"))
         self.rot_btn.pack(side="right", padx=6, pady=3)
+        self.ui_tips.append(HoverTip(self.rot_btn, "Globe Rotation", "Toggles gentle automatic spinning of the 3D Geoscape globe. Drag the globe directly at any time to inspect stations.", "UI"))
         self.test_alert_btn = button(
             gbar,
             "▲ TEST ALERT",
@@ -853,6 +1228,7 @@ class App:
         )
         self.test_alert_btn.config(padx=8, pady=2, font=(MONO, 8, "bold"))
         self.test_alert_btn.pack(side="right", padx=(2, 4), pady=3)
+        self.ui_tips.append(HoverTip(self.test_alert_btn, "Preview Alert Popup", "Shows a harmless test alert overlay and sound preview so you know what a real threshold alert looks like (click overlay or press Esc to dismiss).", "SIMULATION"))
         self.coords_lbl = label(gbar, "18.0°N  42.0°W", 8, GOLD, mono=True)
         self.coords_lbl.pack(side="right", padx=8)
 
@@ -884,10 +1260,15 @@ class App:
         for i, key in enumerate(("XRAY", "KP", "PROTON", "IMF", "WATCH")):
             c = box(cards, PANEL, border=LINE)
             c.pack(side="left", fill="x", expand=True, padx=(0 if i == 0 else 4, 0))
-            label(c, key, 8, DIM, True, mono=True).pack(anchor="w", padx=7, pady=(5, 0))
+            lbl_k = label(c, key, 8, DIM, True, mono=True)
+            lbl_k.pack(anchor="w", padx=7, pady=(5, 0))
             val = label(c, "NO DATA" if key != "WATCH" else "IDLE", 9, DIM, True, mono=True)
             val.pack(anchor="w", padx=7, pady=(1, 5))
             self.intel_labels[key] = val
+            if key in INTEL_CARD_HELP:
+                ht, hb, hg = INTEL_CARD_HELP[key]
+                for w in (c, lbl_k, val):
+                    self.ui_tips.append(HoverTip(w, ht, hb, hg))
 
         console_hdr = box(right, PANEL_ALT, border=LINE)
         console_hdr.pack(fill="x")
@@ -897,9 +1278,11 @@ class App:
         clr = button(console_hdr, "CLEAR", self.clear_console)
         clr.config(padx=8, pady=2, font=(MONO, 8, "bold"))
         clr.pack(side="right", padx=6, pady=3)
+        self.ui_tips.append(HoverTip(clr, "Clear Console", "Clears the console display on screen. Saved session logs in Documents/XenoLink are never deleted.", "UI"))
         cp = button(console_hdr, "COPY", self.copy_console)
         cp.config(padx=8, pady=2, font=(MONO, 8, "bold"))
         cp.pack(side="right", padx=2, pady=3)
+        self.ui_tips.append(HoverTip(cp, "Copy Console Output", "Copies all console text and plain-English summaries to your clipboard.", "UI"))
 
         self.geo_area = output(right, height=12)
         write(self.geo_area, self.console_text)
@@ -912,21 +1295,24 @@ class App:
         deck.pack(fill="x", pady=(8, 0))
         dtop = box(deck, PANEL_ALT)
         dtop.pack(fill="x")
-        label(dtop, "OPERATIONS DECK  —  LIVE DATA & HARDWARE TOOLS", 8, GOLD, True, mono=True).pack(
+        label(dtop, "OPERATIONS DECK  —  HOVER ANY BUTTON FOR WHAT IT DOES", 8, GOLD, True, mono=True).pack(
             side="left", padx=10, pady=4
         )
         self.geo_stop_btn = button(dtop, "■ STOP", self.stop_active, danger=True)
         self.geo_stop_btn.config(padx=12, pady=2, font=(MONO, 8, "bold"), state="disabled")
         self.geo_stop_btn.pack(side="right", padx=6, pady=2)
+        self.ui_tips.append(HoverTip(self.geo_stop_btn, "Stop Active Run", "Stops whichever tool process or live solar monitor is currently running. Data already logged stays safely on disk.", "CONTROL"))
         self.solar_quick_btn = button(dtop, "◉ START LIVE WATCH (60m)", self.quick_solar)
         self.solar_quick_btn.config(padx=10, pady=2, font=(MONO, 8, "bold"))
         self.solar_quick_btn.pack(side="right", padx=4, pady=2)
+        self.ui_tips.append(HoverTip(self.solar_quick_btn, "Start Live Space-Weather Watch", "Starts polling 6 live NOAA/NASA feeds once per minute for 60 minutes (GOES X-rays, SDO Sun image, Kp storm index, protons, and IMF).", "LIVE FEEDS"))
 
         row1 = box(deck, PANEL)
         row1.pack(fill="x", padx=8, pady=(6, 3))
         row2 = box(deck, PANEL)
         row2.pack(fill="x", padx=8, pady=(0, 6))
         self.quick_buttons = {}
+        self.quick_tips = {}
         for idx, (action_key, caption, is_accent) in enumerate(QUICK_ACTIONS):
             parent_row = row1 if idx < 5 else row2
             btn = button(
@@ -938,6 +1324,10 @@ class App:
             btn.config(font=(MONO, 8, "bold"), pady=6)
             btn.pack(side="left", fill="x", expand=True, padx=3)
             self.quick_buttons[action_key] = btn
+            if action_key in QUICK_ACTION_HELP:
+                ht, hb, hg = QUICK_ACTION_HELP[action_key]
+                tip = HoverTip(btn, ht, hb, hg)
+                self.quick_tips[action_key] = tip
 
     def toggle_rotate(self):
         self.auto_rotate = not self.auto_rotate
@@ -1091,10 +1481,8 @@ class App:
     def handle_quick(self, action_key):
         if action_key == "open-live":
             self.show("live")
-        elif action_key == "seti-scan":
-            self.show("seti-scan")
-        elif action_key == "field-watch":
-            self.show("field-watch")
+        elif action_key in ("seti-scan", "field-watch", "null-manifold", "sandbox-test", "quarantine-test"):
+            self.show(action_key)
         elif action_key == "entropy-os":
             self.run_quick("entropy-epoch", ["--trials", "40", "--mode", "os"], is_live=True, label_override="OS ENTROPY (LIVE)")
         elif action_key == "entropy-jitter":
@@ -1985,33 +2373,44 @@ class App:
                     self._parse_telemetry_line(line, is_live=is_live)
                 elif kind == "done":
                     key, result, rc, is_live = payload
-                    self.results[key] = result
+                    summary = explain_result(key, result, is_live=is_live, rc=rc)
+                    full_result = result + summary
+                    self.results[key] = full_result
                     self.busy = None
                     self._parse_tool_viz(key, result)
                     self._set_quick_busy(False)
                     status = "COMPLETE" if rc == 0 else f"FAILED ({rc})"
+                    append_line(self.geo_area, summary)
                     append_line(
                         self.geo_area,
                         f"=== [{clock(time.time())} UTC] {TOOLS[key][0].upper()} {status} ===\n",
                     )
                     if self.key not in ("live", "geoscape") and hasattr(self, "run_button"):
                         self.run_button.config(state="normal")
+                        if getattr(self, "benchmark_button", None) is not None:
+                            self.benchmark_button.config(state="normal")
                         if self.key == key:
-                            write(self.area, result)
+                            write(self.area, full_result)
 
             while not self.events.empty():
                 key, result = self.events.get()
-                self.results[key] = result
+                is_live = self.active_is_live
+                rc = 0 if result.startswith("Completed") else 1
+                summary = explain_result(key, result, is_live=is_live, rc=rc)
+                full_result = result + summary
+                self.results[key] = full_result
                 self.busy = None
                 self._parse_tool_viz(key, result)
                 self._set_quick_busy(False)
-                if self.active_is_live:
+                if is_live:
                     for line in result.splitlines():
                         self._parse_telemetry_line(line, is_live=True)
                 if self.key not in ("live", "geoscape") and hasattr(self, "run_button"):
                     self.run_button.config(state="normal")
+                    if getattr(self, "benchmark_button", None) is not None:
+                        self.benchmark_button.config(state="normal")
                     if self.key == key:
-                        write(self.area, result)
+                        write(self.area, full_result)
         finally:
             self.root.after(100, self.receive)
 
@@ -2176,13 +2575,17 @@ class App:
             self.archive.trace_add("write", _upd_archive)
         if key == "seti-scan":
             field(form, "Target", "PROXCEN")
-            field(form, "Min SNR", "8", width=7)
-            field(form, "Freq MHz", "1420.405751", width=12)
+            field(form, "Min SNR", "8", width=6)
+            field(form, "Freq MHz", "1420.405751", width=11)
+            field(form, "FFT Size", "65536", width=7)
+            field(form, "Slices", "8", width=4)
             file_picker(live_row, "IQ / Hits CSV", [("IQ / Hits CSV", "*.cu8 *.iq *.bin *.csv"), ("All files", "*.*")])
             file_picker(live_row, "Off-source IQ", [("IQ file", "*.cu8 *.iq *.bin"), ("All files", "*.*")])
             field(live_row, "RTL-TCP", "", width=16)
         if key == "field-watch":
-            field(form, "CO (ppm)", "0", width=8)
+            field(form, "CO (ppm)", "0", width=7)
+            field(form, "Station Lat", "", width=8)
+            field(form, "Station Lon", "", width=8)
             field(live_row, "dump1090", "", width=16)
             file_picker(live_row, "Telemetry CSV", [("CSV", "*.csv"), ("All files", "*.*")])
         if key in ("seti-scan", "field-watch"):
@@ -2198,40 +2601,108 @@ class App:
             ).pack(side="left")
         if key == "entropy-epoch":
             field(form, "Trials", "40", width=8)
-            field(form, "Mode", "sim", ["sim", "os", "jitter", "device"], width=9)
+            field(form, "Mode", "os", ["os", "jitter", "device", "sim"], width=9)
             file_picker(live_row, "Device file", [("All files", "*.*")])
         if key == "sandbox-test":
+            field(form, "Bits", "", width=22)
             field(live_row, "Optical TCP", "", width=16)
             file_picker(live_row, "Bits file", [("All files", "*.*")])
+            file_picker(live_row, "Shares file", [("Text / Shares", "*.txt *.shares"), ("All files", "*.*")])
+            button(form, "Provision 3/5 Shares…", self._provision_shares_dialog).pack(side="left", padx=(6, 0))
         if key == "null-manifold":
             file_picker(live_row, "Background CSV", [("CSV", "*.csv"), ("All files", "*.*")])
             file_picker(live_row, "Candidate CSV", [("CSV", "*.csv"), ("All files", "*.*")])
         if key == "entangled-litmus":
             file_picker(live_row, "Trials CSV", [("CSV", "*.csv"), ("All files", "*.*")])
         if key == "unitary-veto":
+            field(form, "Cand RA\"", "", width=8)
+            field(form, "Cand Dec\"", "", width=8)
+            field(form, "PSF\"", "6.5", width=5)
             file_picker(live_row, "Signal CSV", [("CSV", "*.csv"), ("All files", "*.*")])
             file_picker(live_row, "Catalog CSV", [("CSV", "*.csv"), ("All files", "*.*")])
         if key == "quarantine-test":
             file_picker(live_row, "Payload file", [("All files", "*.*")])
         if key == "neuro-loop":
+            file_picker(live_row, "Schedule file", [("Schedule", "*.txt *.sched"), ("All files", "*.*")])
             file_picker(live_row, "Observations CSV", [("CSV", "*.csv"), ("All files", "*.*")])
+            button(form, "Register Schedule…", self._register_schedule_dialog).pack(side="left")
 
         runbar = box(self.tools, BG)
         runbar.pack(fill="x", pady=12)
-        self.run_button = button(runbar, "Run " + name, self.run, True)
-        self.run_button.pack(side="left")
+        if key in ("voyager", "demo", "entropy-epoch"):
+            self.run_button = button(runbar, "Run " + name, lambda: self.run(simulate=False), True)
+            self.run_button.pack(side="left")
+            HoverTip(self.run_button, f"Run {name}", TOOLS[key][1], "LIVE" if key != "demo" else "SIMULATION")
+            self.benchmark_button = None
+        else:
+            self.run_button = button(runbar, "Run Live " + name, lambda: self.run(simulate=False), True)
+            self.run_button.pack(side="left")
+            HoverTip(self.run_button, f"Run Live {name}", "Runs against the real hardware address, device, or file you selected above. Refuses to silently substitute fake data.", "HARDWARE / FILE")
+            self.benchmark_button = button(runbar, "Run Offline Benchmark", lambda: self.run(simulate=True))
+            self.benchmark_button.pack(side="left", padx=(8, 0))
+            HoverTip(self.benchmark_button, "Run Offline Benchmark", "Runs the built-in synthetic self-test so you can verify the math pipeline and safety gates without hardware.", "SIMULATION")
         if self.busy:
             self.run_button.config(state="disabled")
+            if self.benchmark_button is not None:
+                self.benchmark_button.config(state="disabled")
         button(runbar, "Back to Geoscape", lambda: self.show("geoscape")).pack(side="right", padx=(6, 0))
         button(runbar, "Copy output", self.copy).pack(side="right")
         self.area = output(self.tools)
         write(self.area, self.results.get(key, "Ready. Results will appear here."))
 
+    def _provision_shares_dialog(self):
+        out = filedialog.asksaveasfilename(
+            title="Save 3-of-5 Shamir Custodian Shares",
+            defaultextension=".shares",
+            initialfile="custodian_shares.shares",
+            filetypes=[("Shares file", "*.shares *.txt"), ("All files", "*.*")],
+        )
+        if not out:
+            return
+        res = sp.run(
+            [self.exe, "sandbox-test", "--provision-shares", out, "--threshold", "3", "--total", "5"],
+            check=False,
+            cwd=HOME,
+            encoding="utf8",
+            errors="replace",
+            stdout=sp.PIPE,
+            stderr=sp.STDOUT,
+            creationflags=getattr(sp, "CREATE_NO_WINDOW", 0),
+        )
+        if "Shares file" in self.file_vars and res.returncode == 0:
+            self.file_vars["Shares file"].set(out)
+        summary = explain_result("sandbox-test", res.stdout, is_live=True, rc=res.returncode)
+        write(self.area, ("Completed\n\n" if res.returncode == 0 else f"Failed ({res.returncode})\n\n") + res.stdout + summary)
+
+    def _register_schedule_dialog(self):
+        out = filedialog.asksaveasfilename(
+            title="Save Pre-Registered Blinded Schedule",
+            defaultextension=".sched",
+            initialfile="blinded_schedule.sched",
+            filetypes=[("Schedule file", "*.sched *.txt"), ("All files", "*.*")],
+        )
+        if not out:
+            return
+        res = sp.run(
+            [self.exe, "neuro-loop", "--register", "--trials", "10", "--out", out],
+            check=False,
+            cwd=HOME,
+            encoding="utf8",
+            errors="replace",
+            stdout=sp.PIPE,
+            stderr=sp.STDOUT,
+            creationflags=getattr(sp, "CREATE_NO_WINDOW", 0),
+        )
+        if "Schedule file" in self.file_vars and res.returncode == 0:
+            self.file_vars["Schedule file"].set(out)
+        summary = explain_result("neuro-loop", res.stdout, is_live=True, rc=res.returncode)
+        write(self.area, ("Completed\n\n" if res.returncode == 0 else f"Failed ({res.returncode})\n\n") + res.stdout + summary)
+
     def copy(self):
         self.root.clipboard_clear()
         self.root.clipboard_append(self.area.get("1.0", "end-1c"))
 
-    def arguments(self):
+    def arguments(self, simulate=False):
         key = self.key
         args = [self.exe, key]
         values = {k: v.get().strip() for k, v in self.fields.items()}
@@ -2270,12 +2741,16 @@ class App:
             args += ["--snr" if scan else "--co-ppm", str(num)]
             if self.option.get():
                 args.append("--inject-test" if scan else "--adsb-match")
-            if scan:
+            if scan and not simulate:
                 if values.get("Freq MHz"):
                     fm = float(values["Freq MHz"])
                     if not math.isfinite(fm) or fm <= 0:
                         raise ValueError("Enter a positive frequency in MHz.")
                     args += ["--freq-mhz", str(fm)]
+                if values.get("FFT Size"):
+                    args += ["--fft-size", str(int(values["FFT Size"]))]
+                if values.get("Slices"):
+                    args += ["--slices", str(int(values["Slices"]))]
                 if values.get("RTL-TCP"):
                     args += ["--rtl-tcp", values["RTL-TCP"]]
                     is_live = True
@@ -2288,49 +2763,77 @@ class App:
                 if off_iq:
                     args += ["--off-source-iq", off_iq]
                     is_live = True
-            else:
+            elif not scan and not simulate:
                 if values.get("dump1090"):
                     args += ["--adsb-addr", values["dump1090"]]
                     is_live = True
+                if values.get("Station Lat") and values.get("Station Lon"):
+                    args += [
+                        "--station-lat", str(float(values["Station Lat"])),
+                        "--station-lon", str(float(values["Station Lon"])),
+                    ]
                 if fvals.get("Telemetry CSV"):
                     args += ["--telemetry-csv", fvals["Telemetry CSV"]]
                     is_live = True
-        if key == "sandbox-test":
+        if key == "sandbox-test" and not simulate:
+            if values.get("Bits"):
+                clean_bits = re.sub(r"[^01]", "", values["Bits"])
+                if not clean_bits:
+                    raise ValueError("Enter binary 0 and 1 characters in Bits.")
+                args += ["--bits", clean_bits]
+                is_live = True
             if values.get("Optical TCP"):
                 args += ["--optical-tcp", values["Optical TCP"]]
+                if fvals.get("Shares file"):
+                    args += ["--shares-file", fvals["Shares file"]]
                 is_live = True
             if fvals.get("Bits file"):
                 args += ["--bits-file", fvals["Bits file"]]
                 is_live = True
-        if key == "null-manifold":
+        if key == "null-manifold" and not simulate:
             if fvals.get("Background CSV") and fvals.get("Candidate CSV"):
                 args += ["--bg-csv", fvals["Background CSV"], "--candidate-csv", fvals["Candidate CSV"]]
                 is_live = True
-        if key == "entangled-litmus" and fvals.get("Trials CSV"):
+        if key == "entangled-litmus" and not simulate and fvals.get("Trials CSV"):
             args += ["--trials-csv", fvals["Trials CSV"]]
             is_live = True
-        if key == "unitary-veto":
+        if key == "unitary-veto" and not simulate:
             if fvals.get("Signal CSV"):
                 args += ["--signal-csv", fvals["Signal CSV"]]
                 is_live = True
             if fvals.get("Catalog CSV"):
-                args += ["--catalog-csv", fvals["Catalog CSV"]]
+                if not values.get("Cand RA\"") or not values.get("Cand Dec\""):
+                    raise ValueError("Enter Candidate RA\" and Dec\" when using a Catalog CSV.")
+                args += [
+                    "--catalog-csv", fvals["Catalog CSV"],
+                    "--candidate-ra", str(float(values["Cand RA\""])),
+                    "--candidate-dec", str(float(values["Cand Dec\""])),
+                ]
+                if values.get("PSF\""):
+                    args += ["--psf-arcsec", str(float(values["PSF\""]))]
                 is_live = True
-        if key == "quarantine-test" and fvals.get("Payload file"):
+        if key == "quarantine-test" and not simulate and fvals.get("Payload file"):
             args += ["--payload-file", fvals["Payload file"]]
             is_live = True
-        if key == "neuro-loop" and fvals.get("Observations CSV"):
-            args += ["--obs-csv", fvals["Observations CSV"]]
+        if key == "neuro-loop" and not simulate and fvals.get("Observations CSV"):
+            if not fvals.get("Schedule file"):
+                raise ValueError("Choose a pre-registered Schedule file alongside Observations CSV.")
+            args += ["--unblind", "--schedule", fvals["Schedule file"], "--obs-csv", fvals["Observations CSV"]]
             is_live = True
 
-        if not is_live and key not in ("voyager", "demo", "entropy-epoch"):
+        if simulate:
             args.append("--simulate")
+            is_live = False
+        elif not is_live and key not in ("voyager", "demo", "entropy-epoch"):
+            raise ValueError(
+                "Provide a live hardware/file input above, or click 'Run Offline Benchmark' for the synthetic self-test."
+            )
         self._next_is_live = is_live
         return args
 
-    def run(self):
+    def run(self, simulate=False):
         try:
-            args = self.arguments()
+            args = self.arguments(simulate=simulate)
         except ValueError as e:
             messagebox.showerror("Check inputs", str(e))
             return
@@ -2341,6 +2844,8 @@ class App:
         self.active_op_start = time.time()
         self.active_links = list(TOOL_LINKS.get(key, []))
         self.run_button.config(state="disabled")
+        if getattr(self, "benchmark_button", None) is not None:
+            self.benchmark_button.config(state="disabled")
         self._set_quick_busy(True, TOOLS[key][0].upper())
         self.results[key] = "Running " + TOOLS[key][0] + "…"
         write(self.area, self.results[key])

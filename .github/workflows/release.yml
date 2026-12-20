@@ -78,18 +78,10 @@ jobs:
           mkdir -p "$STAGE/assets" dist
           cp target/release/xenolink "$STAGE/xenolink"
           chmod +x "$STAGE/xenolink"
-          cp assets/mark.png "$STAGE/assets/mark.png"
+          cp assets/mark.png assets/mark.svg "$STAGE/assets/"
           cp README.md LICENSE "$STAGE/"
-          cat > "$STAGE/xenolink.desktop" <<'EOF'
-          [Desktop Entry]
-          Type=Application
-          Name=XenoLink Observatory
-          Comment=Space-weather monitor and signal-testing workbench
-          Exec=xenolink gui
-          Icon=xenolink
-          Terminal=false
-          Categories=Science;Utility;
-          EOF
+          cp packaging/linux/xenolink-observatory.desktop "$STAGE/xenolink.desktop"
+          cp packaging/linux/xenolink-live@.service "$STAGE/xenolink-live@.service"
           tar -C target -czf dist/xenolink-linux-x86_64.tar.gz xenolink-linux-x86_64
       - uses: actions/upload-artifact@v4
         with:
@@ -125,11 +117,11 @@ jobs:
           - **Checksums & notices:** \`SHA256SUMS.txt\`, \`ThirdPartyNotices.txt\`
 
           ### Highlights
-          - **Classic split-X emblem restored** for the window corner, taskbar, and sidebar beside the \`XEN0LINK\` wordmark.
-          - **Honest Geoscape:** Removed decorative bouncing radio arcs and collapsed \`AREC\`; only live-polled \`SWPC ↔ SDO\` lights up when the solar monitor is active, with static reference pins dimmed and a live/ref legend.
-          - **Inline \`(?)\` hover tooltips:** \`HelpBadge\` beside every sidebar module (fixed \`FONT\` constant, hover highlight, border, and screen-edge clamping), mirrored in \`README.md\`.
-          - **DSP & CLI hardening:** Iterative radix-2 Cooley-Tukey FFT in \`hardware.rs\`, HTTP 200 status verification for \`dump1090\`, \`--off-source-iq\` RFI vetoing in \`seti-scan\`, generalized Blimpy/TurboSETI \`.h5\` filterbank analysis in \`src/voyager.py\`, and explicit \`--simulate\` gating across all simulation commands (bare \`xenolink\` defaults to \`help\`).
-          - **Cross-platform polish:** \`python3\` auto-selection on Linux, \`xdg-open\`/\`open\`/\`os.startfile\` path handling, platform-appropriate fonts, and automated Windows + Linux release builds.
+          - **OS-isolated Aegis VM (real confinement):** Untrusted SKI/Rosetta payloads execute inside a dedicated `xenolink --aegis-worker` child process with parent-enforced Windows Job Objects (128 MB cap, 2s CPU, max 1 process, kill-on-close, full UI restrictions) + process mitigations (ACG, strict handles, no child process creation), or Linux `setrlimit` (`RLIMIT_AS`, `RLIMIT_CPU`, `RLIMIT_FSIZE=0`, `RLIMIT_CORE=0`), `PR_SET_NO_NEW_PRIVS`, and `unshare(CLONE_NEWUSER|CLONE_NEWNET)` fallback. Both benign payloads and hostile Omega bombs run inside the isolated worker with structured `HALT` reporting and zero silent in-process fallback.
+          - **Intuitive Operations Deck & telemetry hover tooltips:** Hover over any Operations Deck button, live telemetry card (`XRAY`, `KP`, `PROTON`, `IMF`, `WATCH`), sidebar module, or action button for instant plain-English descriptions and `LIVE` / `HARDWARE` / `SIMULATION` mode badges.
+          - **Plain-English result summaries:** Every completed run automatically appends a `PLAIN-ENGLISH SUMMARY (WHAT THIS MEANS)` section explaining data provenance, key numbers, and practical next steps in everyday language.
+          - **Upgraded real DSP, ADS-B 3D cone veto, & two-phase blinded protocols:** Multi-slice waterfall FFT (up to 262,144 pts), 3D ADS-B sightline cone veto, min-max normalized β-VAE, Bell-CHSH standard error & sigma, streaming zero-semantics quarantine, SHA-256 Shamir share provisioning (`--provision-shares` + GUI dialog), and two-phase OS-CSPRNG blinded schedule registration (`--register` + GUI dialog).
+          - **Linux packaging consolidated:** Includes `packaging/linux/xenolink-live@.service`, `packaging/linux/xenolink-observatory.desktop`, and `tools/build_linux.sh`.
 
           ### Verify checksums
           \`\`\`powershell

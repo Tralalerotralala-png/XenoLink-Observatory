@@ -1,17 +1,19 @@
 use std::env;
+use std::io::Read;
 use std::path::Path;
-use std::time::Duration;
-use xenolink::aegis_sandbox::{AegisVm, DarkForestGate, SandboxPolicy};
+use std::thread;
+use std::time::{Duration, Instant};
+use xenolink::aegis_sandbox::{
+    load_shares_file, save_shares_file, AegisIsolatedRunner, DarkForestGate, SandboxPolicy,
+};
 use xenolink::conjectures::{
     aggressive_spectral_subtraction, classical_taylor_tree_efficiency, compute_chsh_witness,
-    musical_noise_index, orthogonal_resolution_veto, simulate_bell_trials,
+    estimate_noise_psd, musical_noise_index, orthogonal_resolution_veto, simulate_bell_trials,
     unitary_phase_preserving_denoise, BetaVaeManifold, EntangledWitnessLitmus,
     FieldObservationInput, HighResSource, ObserverBiometrics, QuarantineVault, QuarantinedPayload,
     ReverseArchiveIndex, ShamBlindedSession, SkyTelemetryFrame, WidePsfCandidate,
 };
-use xenolink::hardware::{
-    self, RtlTcpRadioDriver, TcpOpticalTransceiver,
-};
+use xenolink::hardware::{self, RtlTcpRadioDriver, TcpOpticalTransceiver};
 use xenolink::medium_hal::{
     EntropySourceMode, HydrogenLineRadioDriver, QuantumEntropyBus, TransportChannel,
 };
@@ -45,6 +47,10 @@ fn python_command() -> std::process::Command {
 fn main() {
     let args: Vec<String> = env::args().collect();
     let cmd = args.get(1).map(String::as_str).unwrap_or("help");
+
+    if cmd == "--aegis-worker" {
+        xenolink::aegis_sandbox::run_worker_main();
+    }
 
     match cmd {
         "gui" => {
@@ -105,7 +111,7 @@ fn main() {
             }
         }
         "voyager" => {
-            let status = match std::process::Command::new("uv")
+            let uv_attempt = std::process::Command::new("uv")
                 .args([
                     "run",
                     "--no-project",
@@ -122,12 +128,20 @@ fn main() {
                     include_str!("voyager.py"),
                 ])
                 .args(&args[2..])
-                .status()
-            {
+                .status();
+
+            let status = match uv_attempt {
                 Ok(s) => s,
-                Err(e) => fail_exit(format!(
-                    "uv is required for Voyager HDF5 replay ({e})"
-                )),
+                Err(_) => match python_command()
+                    .args(["-I", "-c", include_str!("voyager.py")])
+                    .args(&args[2..])
+                    .status()
+                {
+                    Ok(s) => s,
+                    Err(e) => fail_exit(format!(
+                        "Either uv or Python 3.11+ with h5py, hdf5plugin, and numpy is required for Voyager HDF5 replay ({e})"
+                    )),
+                },
             };
             if !status.success() {
                 std::process::exit(status.code().unwrap_or(1));
@@ -158,7 +172,12 @@ fn main() {
             sep();
             run_field_watch(&sim);
             sep();
-            run_entropy_epoch(&["--trials".into(), "40".into(), "--mode".into(), "sim".into()]);
+            run_entropy_epoch(&[
+                "--trials".into(),
+                "40".into(),
+                "--mode".into(),
+                "sim".into(),
+            ]);
             sep();
             run_sandbox_test(&sim);
             sep();
@@ -189,18 +208,20 @@ fn print_usage() {
     println!("Usage:");
     println!("  xenolink gui (desktop observatory)");
     println!("  xenolink live [minutes] (6 NOAA/NASA feeds: GOES X-rays, SDO 171A, Kp, protons, RTSW mag; default 3)");
-    println!("  xenolink voyager [file.h5] [--verify-voyager] [--verify-sha256 HEX] [--mask-center N] (HDF5 filterbank analyzer, requires uv)");
+    println!("  xenolink voyager [file.h5] [--verify-voyager] [--verify-sha256 HEX] [--mask-center N]");
     println!("  xenolink demo (run all 9 offline verification benchmarks)");
-    println!("  xenolink seti-scan [--target NAME] [--snr F64] [--inject-test] [--simulate]");
+    println!("  xenolink seti-scan [--target NAME] [--snr F64] [--fft-size POW2] [--slices N] [--inject-test] [--simulate]");
     println!("           [--rtl-tcp HOST:PORT --freq-mhz F64 --sample-rate-hz U32] [--iq-file PATH] [--off-source-iq PATH] [--hits-csv PATH]");
-    println!("  xenolink field-watch [--adsb-match] [--co-ppm F64] [--telemetry-csv PATH] [--adsb-addr HOST:PORT] [--simulate]");
-    println!("  xenolink entropy-epoch [--trials N] [--mode os|device|jitter|sim] [--device PATH]");
-    println!("  xenolink sandbox-test [--bits 0101...] [--bits-file PATH] [--optical-tcp HOST:PORT] [--simulate]");
+    println!("  xenolink field-watch [--adsb-match] [--co-ppm F64] [--telemetry-csv PATH] [--adsb-addr HOST:PORT]");
+    println!("           [--station-lat F64 --station-lon F64 --station-alt-m F64 --adsb-cone-deg F64] [--veto-any-aircraft] [--watch-s N] [--simulate]");
+    println!("  xenolink entropy-epoch [--trials N] [--epochs N] [--mode os|device|jitter|sim] [--device PATH]");
+    println!("  xenolink sandbox-test [--bits 0101...] [--bits-file PATH] [--optical-tcp HOST:PORT --shares-file PATH | --dev-self-quorum]");
+    println!("           [--provision-shares PATH --threshold K --total N] [--simulate]");
     println!("  xenolink null-manifold [--bg-csv PATH] [--candidate-csv PATH] [--simulate]");
     println!("  xenolink entangled-litmus [--trials-csv PATH] [--simulate]");
-    println!("  xenolink unitary-veto [--signal-csv PATH] [--catalog-csv PATH] [--simulate]");
+    println!("  xenolink unitary-veto [--signal-csv PATH] [--catalog-csv PATH --candidate-ra F64 --candidate-dec F64 --psf-arcsec F64] [--simulate]");
     println!("  xenolink quarantine-test [--payload-file PATH] [--simulate]");
-    println!("  xenolink neuro-loop [--obs-csv PATH] [--simulate]");
+    println!("  xenolink neuro-loop [--register --out PATH --trials N] [--unblind --schedule PATH --obs-csv PATH] [--simulate]");
 }
 
 fn get_flag_value(args: &[String], flag: &str) -> Option<String> {
@@ -230,11 +251,20 @@ fn run_seti_scan(args: &[String]) {
     let sample_rate_hz: u32 = get_flag_value(args, "--sample-rate-hz")
         .and_then(|v| v.parse().ok())
         .unwrap_or(2_048_000);
+    let fft_size: usize = get_flag_value(args, "--fft-size")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(65_536)
+        .clamp(1024, 262_144);
+    let slices: usize = get_flag_value(args, "--slices")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(8)
+        .clamp(1, 64);
 
     if let Some(addr) = get_flag_value(args, "--rtl-tcp") {
+        let capture_samples = fft_size.saturating_mul(slices).min(4_194_304);
         println!(
-            "[SETI-SCAN LIVE RTL-TCP] Target: {} | Addr: {} | {:.6} MHz | {} S/s | Min SNR: {:.1}",
-            target, addr, freq_mhz, sample_rate_hz, min_snr
+            "[SETI-SCAN LIVE RTL-TCP] Target: {} | Addr: {} | {:.6} MHz | {} S/s | FFT={} x {} slices | Min SNR: {:.1}",
+            target, addr, freq_mhz, sample_rate_hz, fft_size, slices, min_snr
         );
         let mut sdr = RtlTcpRadioDriver::connect(&addr, Duration::from_secs(5))
             .unwrap_or_else(|e| fail_exit(e));
@@ -246,11 +276,18 @@ fn run_seti_scan(args: &[String]) {
             .unwrap_or_else(|e| fail_exit(e));
         sdr.set_sample_rate_hz(sample_rate_hz)
             .unwrap_or_else(|e| fail_exit(e));
-        let iq = sdr.capture_iq_samples(1024).unwrap_or_else(|e| fail_exit(e));
-        let (hits, stamp) =
-            hardware::extract_narrowband_hits(&iq, freq_mhz, f64::from(sample_rate_hz), min_snr);
+        let iq = sdr
+            .capture_iq_samples(capture_samples)
+            .unwrap_or_else(|e| fail_exit(e));
+        let (hits, stamp) = hardware::extract_waterfall_hits(
+            &iq,
+            freq_mhz,
+            f64::from(sample_rate_hz),
+            min_snr,
+            fft_size,
+        );
         println!(
-            "  Captured {} IQ samples (bin BW={:.1} Hz) -> {} peak(s) >= {:.1}x median",
+            "  Captured {} IQ samples (bin BW={:.2} Hz) -> {} peak(s) >= {:.1}x median",
             stamp.sample_count,
             stamp.channel_bw_hz,
             hits.len(),
@@ -268,28 +305,33 @@ fn run_seti_scan(args: &[String]) {
 
     if let Some(iq_path) = get_flag_value(args, "--iq-file") {
         println!(
-            "[SETI-SCAN LIVE IQ FILE] Target: {} | File: {} | {:.6} MHz | Min SNR: {:.1}",
-            target, iq_path, freq_mhz, min_snr
+            "[SETI-SCAN LIVE IQ FILE] Target: {} | File: {} | {:.6} MHz | FFT={} | Min SNR: {:.1}",
+            target, iq_path, freq_mhz, fft_size, min_snr
         );
-        let (mut hits, stamp) = hardware::parse_iq_cu8_file(
+        let (mut hits, stamp) = hardware::parse_iq_cu8_file_with_fft(
             Path::new(&iq_path),
             freq_mhz,
             f64::from(sample_rate_hz),
             min_snr,
+            fft_size,
         )
         .unwrap_or_else(|e| fail_exit(e));
         let mut rfi_catalog: Vec<NarrowbandHit> = Vec::new();
         if let Some(off_path) = get_flag_value(args, "--off-source-iq") {
-            let (off_hits, off_stamp) = hardware::parse_iq_cu8_file(
+            let (off_hits, off_stamp) = hardware::parse_iq_cu8_file_with_fft(
                 Path::new(&off_path),
                 freq_mhz,
                 f64::from(sample_rate_hz),
                 min_snr,
+                fft_size,
             )
             .unwrap_or_else(|e| fail_exit(e));
             let tol_mhz = (stamp.channel_bw_hz.max(off_stamp.channel_bw_hz) * 2.0) / 1e6;
             for hit in &mut hits {
-                if off_hits.iter().any(|o| (o.freq_mhz - hit.freq_mhz).abs() <= tol_mhz) {
+                if off_hits
+                    .iter()
+                    .any(|o| (o.freq_mhz - hit.freq_mhz).abs() <= tol_mhz)
+                {
                     hit.seen_in_off_source = true;
                 }
             }
@@ -302,7 +344,7 @@ fn run_seti_scan(args: &[String]) {
             rfi_catalog = off_hits;
         }
         println!(
-            "  Loaded {} IQ samples (bin BW={:.1} Hz) -> {} peak(s)",
+            "  Loaded {} IQ samples (bin BW={:.2} Hz) -> {} peak(s)",
             stamp.sample_count,
             stamp.channel_bw_hz,
             hits.len()
@@ -342,7 +384,10 @@ fn run_seti_scan(args: &[String]) {
     if !has_flag(args, "--simulate") {
         fail_exit("No live input supplied. Pass --rtl-tcp, --iq-file, --hits-csv, or --simulate for the offline benchmark.".into());
     }
-    println!("[SETI-SCAN SIMULATION] Target: {} | Min SNR: {:.1}", target, min_snr);
+    println!(
+        "[SETI-SCAN SIMULATION] Target: {} | Min SNR: {:.1}",
+        target, min_snr
+    );
 
     if inject_test {
         let recall = Blc1VerificationFilter::run_synthetic_injection_recall(min_snr);
@@ -380,7 +425,8 @@ fn run_seti_scan(args: &[String]) {
         seen_in_off_source: false,
     };
 
-    let v1 = Blc1VerificationFilter::verify(&blc1_like, std::slice::from_ref(&rfi_lookalike), min_snr);
+    let v1 =
+        Blc1VerificationFilter::verify(&blc1_like, std::slice::from_ref(&rfi_lookalike), min_snr);
     let v2 = Blc1VerificationFilter::verify(&clean_hi_soi, &[rfi_lookalike], min_snr);
     println!("  blc1-Filter {} -> {:?}", blc1_like.id, v1);
     println!("  blc1-Filter {} -> {:?}", clean_hi_soi.id, v2);
@@ -416,7 +462,10 @@ fn run_seti_scan(args: &[String]) {
         },
     ];
     let persistent = CrossEpochMatcher::find_persistent(&epoch_hits, 10.0, 2, min_snr);
-    println!("  CrossEpoch persistent ON-only matches: {}", persistent.len());
+    println!(
+        "  CrossEpoch persistent ON-only matches: {}",
+        persistent.len()
+    );
 
     if v2 == RfiVerdict::PromotedSignalOfInterest && !persistent.is_empty() {
         println!("Simulated candidate only. Independent verification pending. Reply blocked.");
@@ -427,25 +476,108 @@ fn run_seti_scan(args: &[String]) {
 
 fn run_field_watch(args: &[String]) {
     let mut adsb_match = has_flag(args, "--adsb-match");
+    let veto_any_aircraft = has_flag(args, "--veto-any-aircraft");
     let co_ppm: f64 = get_flag_value(args, "--co-ppm")
         .and_then(|v| v.parse().ok())
         .unwrap_or(0.0);
+    let station_lat: Option<f64> =
+        get_flag_value(args, "--station-lat").and_then(|v| v.parse().ok());
+    let station_lon: Option<f64> =
+        get_flag_value(args, "--station-lon").and_then(|v| v.parse().ok());
+    let station_alt_m: f64 = get_flag_value(args, "--station-alt-m")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0.0);
+    let cone_deg: f64 = get_flag_value(args, "--adsb-cone-deg")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(15.0_f64)
+        .clamp(0.5, 90.0);
+    let watch_s: Option<u64> = get_flag_value(args, "--watch-s").and_then(|v| v.parse().ok());
 
-    let had_adsb = get_flag_value(args, "--adsb-addr").is_some();
-    if let Some(addr) = get_flag_value(args, "--adsb-addr") {
-        let aircraft_count = hardware::fetch_dump1090_adsb(&addr).unwrap_or_else(|e| fail_exit(e));
+    let adsb_addr = get_flag_value(args, "--adsb-addr");
+    let mut tracks: Vec<hardware::AircraftTrack> = Vec::new();
+    if let Some(ref addr) = adsb_addr {
+        if let Some(duration_s) = watch_s {
+            if get_flag_value(args, "--telemetry-csv").is_none() {
+                println!(
+                    "[FIELD-WATCH LIVE ADS-B POLL] {} for {} s (every 2 s)",
+                    addr, duration_s
+                );
+                let start = Instant::now();
+                let mut poll = 0usize;
+                while start.elapsed() <= Duration::from_secs(duration_s) {
+                    poll += 1;
+                    let batch =
+                        hardware::fetch_dump1090_aircraft(addr).unwrap_or_else(|e| fail_exit(e));
+                    let with_pos = batch
+                        .iter()
+                        .filter(|t| t.lat_deg.is_some() && t.lon_deg.is_some())
+                        .count();
+                    println!(
+                        "  Poll #{}: {} aircraft ({} with 3D/2D position)",
+                        poll,
+                        batch.len(),
+                        with_pos
+                    );
+                    if start.elapsed() >= Duration::from_secs(duration_s) {
+                        break;
+                    }
+                    thread::sleep(Duration::from_secs(2));
+                }
+                return;
+            }
+        }
+        tracks = hardware::fetch_dump1090_aircraft(addr).unwrap_or_else(|e| fail_exit(e));
+        let with_pos = tracks
+            .iter()
+            .filter(|t| t.lat_deg.is_some() && t.lon_deg.is_some())
+            .count();
         println!(
-            "[FIELD-WATCH LIVE ADS-B] dump1090 {} reported {} active aircraft",
-            addr, aircraft_count
+            "[FIELD-WATCH LIVE ADS-B] dump1090 {} reported {} active aircraft ({} with position)",
+            addr,
+            tracks.len(),
+            with_pos
         );
-        if aircraft_count > 0 {
+        if veto_any_aircraft && !tracks.is_empty() {
             adsb_match = true;
+            println!("  --veto-any-aircraft active: ADS-B veto engaged.");
         }
     }
 
     if let Some(csv_path) = get_flag_value(args, "--telemetry-csv") {
         let (rays, triggers, mut env) =
-            hardware::parse_field_telemetry_csv(Path::new(&csv_path)).unwrap_or_else(|e| fail_exit(e));
+            hardware::parse_field_telemetry_csv(Path::new(&csv_path))
+                .unwrap_or_else(|e| fail_exit(e));
+        if !tracks.is_empty() {
+            if let (Some(lat), Some(lon)) = (station_lat, station_lon) {
+                if !rays.is_empty() {
+                    if let Some((matched, sep_deg)) = hardware::adsb_matches_sightline(
+                        &tracks,
+                        lat,
+                        lon,
+                        station_alt_m,
+                        &rays,
+                        cone_deg,
+                    ) {
+                        adsb_match = true;
+                        println!(
+                            "  3D ADS-B sightline match: {} ({}) within {:.2}° (cone {:.1}°)",
+                            matched.flight.as_deref().unwrap_or("UNKNOWN"),
+                            matched.hex,
+                            sep_deg,
+                            cone_deg
+                        );
+                    } else {
+                        println!(
+                            "  3D ADS-B cone check: 0 of {} aircraft within {:.1}° of sensor sightline(s).",
+                            tracks.len(),
+                            cone_deg
+                        );
+                    }
+                }
+            } else if !veto_any_aircraft {
+                println!("  Note: pass --station-lat and --station-lon for 3D ADS-B sightline cone veto (or --veto-any-aircraft for global veto).");
+            }
+        }
         if adsb_match {
             env.ads_b_transponder_match = true;
         }
@@ -472,9 +604,10 @@ fn run_field_watch(args: &[String]) {
         return;
     }
 
-    if had_adsb && !has_flag(args, "--simulate") {
+    if adsb_addr.is_some() && !has_flag(args, "--simulate") {
         println!(
-            "  ADS-B check complete (match={}). Pass --telemetry-csv to fuse sensor records or --simulate for the offline benchmark.",
+            "  ADS-B check complete (aircraft={}, veto={}). Pass --telemetry-csv to fuse sensor records or --watch-s N for continuous polling.",
+            tracks.len(),
             adsb_match
         );
         return;
@@ -556,7 +689,11 @@ fn run_entropy_epoch(args: &[String]) {
         .and_then(|v| v.parse().ok())
         .unwrap_or(40)
         .max(10);
-    let mode_str = get_flag_value(args, "--mode").unwrap_or_else(|| "sim".into());
+    let epochs: usize = get_flag_value(args, "--epochs")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1)
+        .clamp(1, 1000);
+    let mode_str = get_flag_value(args, "--mode").unwrap_or_else(|| "os".into());
     let device_arg = get_flag_value(args, "--device");
 
     let (mut active_bus, mut control_bus, label) = match mode_str.as_str() {
@@ -566,7 +703,8 @@ fn run_entropy_epoch(args: &[String]) {
             "LIVE OS CSPRNG",
         ),
         "device" => {
-            let dev = device_arg.unwrap_or_else(|| fail_exit("--mode device requires --device <PATH>".into()));
+            let dev = device_arg
+                .unwrap_or_else(|| fail_exit("--mode device requires --device <PATH>".into()));
             (
                 QuantumEntropyBus::from_device_file(&dev),
                 QuantumEntropyBus::new(EntropySourceMode::OsCsprng),
@@ -578,38 +716,72 @@ fn run_entropy_epoch(args: &[String]) {
             QuantumEntropyBus::new(EntropySourceMode::HardwareTimingJitter),
             "HARDWARE TIMING JITTER",
         ),
-        _ => (
+        "sim" => (
             QuantumEntropyBus::new(EntropySourceMode::Simulated { seed: 777 }),
             QuantumEntropyBus::new(EntropySourceMode::Simulated { seed: 999 }),
             "SIMULATION",
         ),
+        other => fail_exit(format!(
+            "Unknown --mode '{other}'. Expected one of: os, device, jitter, sim"
+        )),
     };
 
-    let mut epoch = PreRegisteredEpoch::register(format!("EPOCH-{}", mode_str.to_uppercase()), trials)
-        .expect("valid pre-registered epoch");
+    for ep in 1..=epochs {
+        let ep_id = if epochs == 1 {
+            format!("EPOCH-{}", mode_str.to_uppercase())
+        } else {
+            format!("EPOCH-{}-{ep:03}", mode_str.to_uppercase())
+        };
+        let mut epoch = PreRegisteredEpoch::register(ep_id, trials)
+            .expect("valid pre-registered epoch");
 
-    for _ in 0..trials {
-        let active_bits = active_bus.sample_raw_bits(200);
-        let control_bits = control_bus.sample_raw_bits(200);
-        epoch.push_trial_pair(&active_bits, &control_bits).unwrap();
+        for _ in 0..trials {
+            let active_bits = active_bus
+                .try_sample_raw_bits(200)
+                .unwrap_or_else(|e| fail_exit(format!("Active entropy source error: {e}")));
+            let control_bits = control_bus
+                .try_sample_raw_bits(200)
+                .unwrap_or_else(|e| fail_exit(format!("Control entropy source error: {e}")));
+            epoch.push_trial_pair(&active_bits, &control_bits).unwrap();
+        }
+
+        let report = epoch.finalize().unwrap();
+        println!(
+            "[ENTROPY-EPOCH {}] {} (mode={}, T={}x200b XOR-balanced)",
+            label, report.epoch_id, mode_str, report.completed_trials
+        );
+        println!(
+            "  Active Z: {:+.3} | rho: {:+.4} | Corr Z: {:+.3} | Control Z: {:+.3} | >=5σ: {}",
+            report.raw_stouffer_z,
+            report.lag1_autocorrelation,
+            report.autocorr_corrected_z,
+            report.control_corrected_z,
+            report.significant_after_controls
+        );
     }
-
-    let report = epoch.finalize().unwrap();
-    println!(
-        "[ENTROPY-EPOCH {}] {} (mode={}, T={}x200b XOR-balanced)",
-        label, report.epoch_id, mode_str, report.completed_trials
-    );
-    println!(
-        "  Active Z: {:+.3} | rho: {:+.4} | Corr Z: {:+.3} | Control Z: {:+.3} | >=5σ: {}",
-        report.raw_stouffer_z,
-        report.lag1_autocorrelation,
-        report.autocorr_corrected_z,
-        report.control_corrected_z,
-        report.significant_after_controls
-    );
 }
 
 fn run_sandbox_test(args: &[String]) {
+    if let Some(out_path) = get_flag_value(args, "--provision-shares") {
+        let threshold: usize = get_flag_value(args, "--threshold")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(3);
+        let total: usize = get_flag_value(args, "--total")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(5);
+        let (gate, shares) = DarkForestGate::provision_os_csprng(threshold, total)
+            .unwrap_or_else(|e| fail_exit(e.to_string()));
+        save_shares_file(Path::new(&out_path), threshold, &gate.commitment_hex(), &shares)
+            .unwrap_or_else(|e| fail_exit(e));
+        println!(
+            "[DARK-FOREST GATE PROVISIONED] {}/{} Shamir shares written to {}",
+            threshold, total, out_path
+        );
+        println!("  SHA-256 secret commitment: {}", gate.commitment_hex());
+        println!("  Distribute shares to independent custodians and remove the master file.");
+        return;
+    }
+
     let custom_bits: Option<Vec<bool>> = if let Some(bstr) = get_flag_value(args, "--bits") {
         Some(
             bstr.chars()
@@ -621,7 +793,8 @@ fn run_sandbox_test(args: &[String]) {
                 .collect(),
         )
     } else if let Some(bfile) = get_flag_value(args, "--bits-file") {
-        let raw = std::fs::read(&bfile).unwrap_or_else(|e| fail_exit(format!("read '{bfile}': {e}")));
+        let raw =
+            std::fs::read(&bfile).unwrap_or_else(|e| fail_exit(format!("read '{bfile}': {e}")));
         Some(RosettaCompiler::bytes_to_bits(&raw))
     } else {
         None
@@ -639,31 +812,55 @@ fn run_sandbox_test(args: &[String]) {
                 .unwrap()
                 .serialize_bits()
         });
-        let secret = 0x0A11_E4C0_47AC_7001 & ((1u64 << 60) - 1);
-        let (gate, shares) = DarkForestGate::provision(secret, 3, 5, 2026).unwrap();
+
+        let (gate, shares) = if let Some(sfile) = get_flag_value(args, "--shares-file") {
+            let (threshold, commitment, loaded) =
+                load_shares_file(Path::new(&sfile)).unwrap_or_else(|e| fail_exit(e));
+            let gate = DarkForestGate::from_commitment(threshold, commitment)
+                .unwrap_or_else(|e| fail_exit(e.to_string()));
+            (gate, loaded)
+        } else if has_flag(args, "--dev-self-quorum") {
+            println!("  WARNING: --dev-self-quorum enabled (ephemeral self-provisioned quorum for loopback testing only).");
+            DarkForestGate::provision_os_csprng(3, 5).unwrap_or_else(|e| fail_exit(e.to_string()))
+        } else {
+            fail_exit("Transmission requires external custodian shares (--shares-file PATH). Generate shares with --provision-shares PATH, or pass --dev-self-quorum for local loopback testing.".into());
+        };
+
         let mut optical = TcpOpticalTransceiver::connect(&addr, Duration::from_secs(5))
             .unwrap_or_else(|e| fail_exit(e));
         let receipt = gate
-            .authorize_and_transmit(&[shares[0], shares[2], shares[4]], None, &mut optical, &bits)
+            .authorize_and_transmit(&shares, None, &mut optical, &bits)
             .unwrap_or_else(|e| fail_exit(e.to_string()));
         println!(
             "  Transmitted {} bits ({} bytes) over {}",
             receipt.bits_sent, receipt.bytes_emitted, receipt.carrier_description
         );
+        let reply = optical.receive_available(256);
+        if !reply.is_empty() {
+            println!("  Peer reply received: {} bytes", reply.len());
+        }
         return;
     }
 
     if let Some(bits) = custom_bits {
-        println!("[SANDBOX-TEST LIVE PAYLOAD] {} bits", bits.len());
-        let vm = AegisVm::new(SandboxPolicy {
+        println!(
+            "[SANDBOX-TEST LIVE ISOLATED PAYLOAD] {} bits",
+            bits.len()
+        );
+        let runner = AegisIsolatedRunner::new(SandboxPolicy {
             max_steps: 500,
             max_ast_nodes: 512,
             max_decode_depth: 32,
+            max_wall_ms: 1_500,
         });
-        match vm.execute_bits(&bits) {
+        match runner.run_isolated(&bits) {
             Ok(rep) => println!(
-                "  SKI result -> {} ({} steps, peak {} nodes)",
-                rep.result, rep.steps_taken, rep.peak_nodes
+                "  SKI result -> {} ({} steps, peak {} nodes, packet={}, isolation={})",
+                rep.result,
+                rep.steps_taken,
+                rep.peak_nodes,
+                rep.decoded_from_packet,
+                rep.isolation_mode
             ),
             Err(e) => println!("  Payload rejected/halted -> {e}"),
         }
@@ -671,16 +868,17 @@ fn run_sandbox_test(args: &[String]) {
     }
 
     if !has_flag(args, "--simulate") {
-        fail_exit("No payload supplied. Pass --bits, --bits-file, --optical-tcp, or --simulate for the offline benchmark.".into());
+        fail_exit("No payload supplied. Pass --bits, --bits-file, --optical-tcp, --provision-shares, or --simulate for the offline benchmark.".into());
     }
-    println!("[SANDBOX-TEST SIMULATION] RosettaCompiler + DarkForestGate + AegisVm");
+    println!("[SANDBOX-TEST SIMULATION] RosettaCompiler + DarkForestGate + OS-Isolated AegisVm");
 
     let glyph = ["..#..", ".###.", "#.#.#", "#####", "..#..", ".#.#.", "#...#"];
     let ski_prog = SkiTerm::app(
         SkiTerm::app(SkiTerm::app(SkiTerm::S, SkiTerm::K), SkiTerm::K),
         SkiTerm::I,
     );
-    let packet = RosettaCompiler::pack(&glyph, Some(ski_prog), Some(BitgHeader::default())).unwrap();
+    let packet =
+        RosettaCompiler::pack(&glyph, Some(ski_prog), Some(BitgHeader::default())).unwrap();
     let bits = packet.serialize_bits();
 
     let secret = 0x0A11_E4C0_47AC_7001 & ((1u64 << 60) - 1);
@@ -696,27 +894,31 @@ fn run_sandbox_test(args: &[String]) {
     let rx_bytes = radio.receive(receipt.bytes_emitted).unwrap();
     let rx_bits = RosettaCompiler::bytes_to_bits(&rx_bytes);
     let offset = XenoDecoder::hunt_prime_preamble(&rx_bits, &[2, 3, 5, 7, 11]).unwrap();
-    let decoded = RosettaCompiler::decode(&rx_bits[offset..], 32).unwrap();
+    let _decoded = RosettaCompiler::decode(&rx_bits[offset..], 32).unwrap();
 
-    let vm = AegisVm::new(SandboxPolicy {
+    let policy = SandboxPolicy {
         max_steps: 100,
         max_ast_nodes: 256,
         max_decode_depth: 32,
-    });
-    if let Some(prog) = decoded.ski_payload {
-        let rep = vm.execute(prog.clone()).unwrap();
-        println!(
-            "  Benign SKI {} -> {} ({} steps, peak {} nodes)",
-            prog, rep.result, rep.steps_taken, rep.peak_nodes
-        );
+        max_wall_ms: 1_500,
+    };
+    let runner = AegisIsolatedRunner::new(policy);
+    match runner.run_isolated(&rx_bits) {
+        Ok(rep) => println!(
+            "  Isolated packet SKI -> {} ({} steps, peak {} nodes, packet={}, isolation={})",
+            rep.result, rep.steps_taken, rep.peak_nodes, rep.decoded_from_packet, rep.isolation_mode
+        ),
+        Err(e) => fail_exit(format!("Benign isolated packet execution failed: {e}")),
     }
 
     let sii = SkiTerm::app(SkiTerm::app(SkiTerm::S, SkiTerm::I), SkiTerm::I);
     let omega = SkiTerm::app(sii.clone(), sii);
-    println!(
-        "  Hostile Omega bomb -> {}",
-        vm.execute(omega).err().unwrap()
-    );
+    let mut omega_bits = Vec::new();
+    omega.encode_bits(&mut omega_bits);
+    match runner.run_isolated(&omega_bits) {
+        Ok(rep) => fail_exit(format!("Hostile Omega bomb unexpectedly completed: {}", rep.result)),
+        Err(e) => println!("  Hostile Omega bomb -> {e}"),
+    }
 
     let mut probe = SetvProbeSession::new("SOLAR-PROBE-ALPHA");
     probe.advance(SetvHandshakeStage::Presence).unwrap();
@@ -733,8 +935,10 @@ fn run_null_manifold(args: &[String]) {
             "[CONJECTURE 1 LIVE: UNIVERSAL NULL MANIFOLD] bg={} | cand={}",
             bg_path, cand_path
         );
-        let bg_patches = hardware::parse_matrix_csv(Path::new(&bg_path)).unwrap_or_else(|e| fail_exit(e));
-        let cands = hardware::parse_matrix_csv(Path::new(&cand_path)).unwrap_or_else(|e| fail_exit(e));
+        let bg_patches =
+            hardware::parse_matrix_csv(Path::new(&bg_path)).unwrap_or_else(|e| fail_exit(e));
+        let cands =
+            hardware::parse_matrix_csv(Path::new(&cand_path)).unwrap_or_else(|e| fail_exit(e));
         if bg_patches.is_empty() || cands.is_empty() {
             fail_exit("background and candidate CSVs must be non-empty".into());
         }
@@ -804,16 +1008,22 @@ fn run_null_manifold(args: &[String]) {
 
 fn run_entangled_litmus(args: &[String]) {
     if let Some(csv_path) = get_flag_value(args, "--trials-csv") {
-        let trials = hardware::parse_bell_trials_csv(Path::new(&csv_path)).unwrap_or_else(|e| fail_exit(e));
+        let trials =
+            hardware::parse_bell_trials_csv(Path::new(&csv_path)).unwrap_or_else(|e| fail_exit(e));
         let report = compute_chsh_witness(&trials);
         println!(
-            "[CONJECTURE 2 LIVE: BELL-CHSH WITNESS] {} (n={})",
+            "[CONJECTURE 2 LIVE: BELL-CHSH WITNESS] {} (n={}, min_pair={})",
             csv_path,
-            trials.len()
+            trials.len(),
+            report.min_pair_count
         );
         println!(
-            "  S={:.4} | bell_violated={} | DI min-entropy >= {:.4} bits/bit",
-            report.s_witness, report.bell_violated, report.min_entropy_bound_per_bit
+            "  S={:.4} ± {:.4} ({:.2}σ above classical) | bell_violated={} | DI min-entropy >= {:.4} bits/bit",
+            report.s_witness,
+            report.s_std_err,
+            report.sigma_above_classical,
+            report.bell_violated,
+            report.min_entropy_bound_per_bit
         );
         return;
     }
@@ -836,8 +1046,12 @@ fn run_entangled_litmus(args: &[String]) {
         EntangledWitnessLitmus::evaluate_fork(&pap_zener, &pap_di, &base_chsh, &active_chsh);
 
     println!(
-        "  Bell-CHSH witness S={:.3} (violated={}) | DI min-entropy >= {:.3} bits/bit",
-        active_chsh.s_witness, active_chsh.bell_violated, active_chsh.min_entropy_bound_per_bit
+        "  Bell-CHSH witness S={:.3} ± {:.3} ({:.1}σ, violated={}) | DI min-entropy >= {:.3} bits/bit",
+        active_chsh.s_witness,
+        active_chsh.s_std_err,
+        active_chsh.sigma_above_classical,
+        active_chsh.bell_violated,
+        active_chsh.min_entropy_bound_per_bit
     );
     println!(
         "  Case A (sample-size invariant): slope={:.6} -> {:?}",
@@ -855,13 +1069,14 @@ fn run_unitary_veto(args: &[String]) {
     {
         println!("[CONJECTURE 3 LIVE: UNITARY DENOISE + ORTHOGONAL VETO]");
         if let Some(sig_path) = get_flag_value(args, "--signal-csv") {
-            let frames = hardware::parse_matrix_csv(Path::new(&sig_path)).unwrap_or_else(|e| fail_exit(e));
-            if let Some(first) = frames.first() {
-                let noise_psd = vec![0.25; first.len()];
+            let frames =
+                hardware::parse_matrix_csv(Path::new(&sig_path)).unwrap_or_else(|e| fail_exit(e));
+            if !frames.is_empty() {
+                let noise_psd = estimate_noise_psd(&frames);
                 let agg = aggressive_spectral_subtraction(&frames, &noise_psd, 3.5, 0.01);
                 let uni = unitary_phase_preserving_denoise(&frames, &noise_psd, 1.2);
                 println!(
-                    "  {} ({} frames) -> Aggressive MNI={:.3} | Unitary MNI={:.3}",
+                    "  {} ({} frames, empirical median PSD) -> Aggressive MNI={:.3} | Unitary MNI={:.3}",
                     sig_path,
                     frames.len(),
                     musical_noise_index(&agg),
@@ -870,19 +1085,38 @@ fn run_unitary_veto(args: &[String]) {
             }
         }
         if let Some(cat_path) = get_flag_value(args, "--catalog-csv") {
-            let catalog =
-                hardware::parse_highres_catalog_csv(Path::new(&cat_path)).unwrap_or_else(|e| fail_exit(e));
+            let ra: f64 = get_flag_value(args, "--candidate-ra")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or_else(|| {
+                    fail_exit("--catalog-csv requires --candidate-ra <ARCSEC> and --candidate-dec <ARCSEC>".into())
+                });
+            let dec: f64 = get_flag_value(args, "--candidate-dec")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or_else(|| {
+                    fail_exit("--catalog-csv requires --candidate-ra <ARCSEC> and --candidate-dec <ARCSEC>".into())
+                });
+            let psf: f64 = get_flag_value(args, "--psf-arcsec")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(6.5);
+            let ir_sigma: f64 = get_flag_value(args, "--ir-sigma")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(6.1);
+            let catalog = hardware::parse_highres_catalog_csv(Path::new(&cat_path))
+                .unwrap_or_else(|e| fail_exit(e));
             let wise = WidePsfCandidate {
                 id: "CANDIDATE-01".into(),
-                ra_arcsec: catalog.first().map(|s| s.ra_arcsec).unwrap_or(0.0),
-                dec_arcsec: catalog.first().map(|s| s.dec_arcsec).unwrap_or(0.0),
-                psf_radius_arcsec: 6.5,
-                ir_excess_sigma: 6.1,
+                ra_arcsec: ra,
+                dec_arcsec: dec,
+                psf_radius_arcsec: psf,
+                ir_excess_sigma: ir_sigma,
             };
             println!(
-                "  Catalog {} ({} sources) -> {:?}",
+                "  Catalog {} ({} sources, candidate RA={:.2}\" Dec={:.2}\" PSF={:.2}\") -> {:?}",
                 cat_path,
                 catalog.len(),
+                ra,
+                dec,
+                psf,
                 orthogonal_resolution_veto(&wise, &catalog)
             );
         }
@@ -897,7 +1131,7 @@ fn run_unitary_veto(args: &[String]) {
     let frames: Vec<Vec<f64>> = (0..12)
         .map(|_| (0..32).map(|_| rng.next_normal() * 0.5).collect())
         .collect();
-    let noise_psd = vec![0.25; 32];
+    let noise_psd = estimate_noise_psd(&frames);
 
     let agg = aggressive_spectral_subtraction(&frames, &noise_psd, 3.5, 0.01);
     let uni = unitary_phase_preserving_denoise(&frames, &noise_psd, 1.2);
@@ -929,20 +1163,21 @@ fn run_unitary_veto(args: &[String]) {
 
 fn run_quarantine_test(args: &[String]) {
     if let Some(path) = get_flag_value(args, "--payload-file") {
-        let bytes = std::fs::read(&path).unwrap_or_else(|e| fail_exit(format!("read '{path}': {e}")));
-        let payload = QuarantinedPayload::seal(
-            path.clone(),
-            RosettaCompiler::bytes_to_bits(&bytes),
-            true,
-        );
-        let rep = QuarantineVault::inspect_structure(&payload);
+        const MAX_INSPECT_BYTES: u64 = 262_144;
+        let file = std::fs::File::open(&path)
+            .unwrap_or_else(|e| fail_exit(format!("open '{path}': {e}")));
+        let mut bytes = Vec::new();
+        file.take(MAX_INSPECT_BYTES)
+            .read_to_end(&mut bytes)
+            .unwrap_or_else(|e| fail_exit(format!("read '{path}': {e}")));
+        let rep = QuarantineVault::inspect_bytes(&path, &bytes, None);
         println!(
-            "[CONJECTURE 4 LIVE: ZERO-SEMANTICS QUARANTINE] {} ({} bytes)",
+            "[CONJECTURE 4 LIVE: ZERO-SEMANTICS QUARANTINE] {} ({} bytes inspected)",
             path,
             bytes.len()
         );
         println!(
-            "  H={:.3}, LZ77={:.3}, Zipf={:.2}, ABABAB={} => pass={}",
+            "  H={:.3}, LZ77={:.3}, Zipf={:.2}, PeriodicCadence={} => pass={}",
             rep.shannon_entropy,
             rep.lz77_ratio,
             rep.zipf_slope,
@@ -1000,13 +1235,46 @@ fn run_quarantine_test(args: &[String]) {
 }
 
 fn run_neuro_loop(args: &[String]) {
+    if has_flag(args, "--register") {
+        let out_path = get_flag_value(args, "--out")
+            .unwrap_or_else(|| fail_exit("--register requires --out <SCHEDULE_FILE>".into()));
+        let trials: usize = get_flag_value(args, "--trials")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(10);
+        let session_id =
+            get_flag_value(args, "--session-id").unwrap_or_else(|| "HICE-BLINDED".into());
+        let session = ShamBlindedSession::register_with_os_entropy(session_id, trials)
+            .unwrap_or_else(|e| fail_exit(format!("{e:?}")));
+        std::fs::write(&out_path, session.seal_to_string())
+            .unwrap_or_else(|e| fail_exit(format!("write '{out_path}': {e}")));
+        println!(
+            "[CONJECTURE 5 PHASE 1: PRE-REGISTERED SCHEDULE] {} ({} trials)",
+            out_path,
+            session.trial_count()
+        );
+        println!("  SHA-256 commitment: {}", session.commitment_sha256());
+        println!("  Keep schedule sealed until observations are logged, then run --unblind --schedule {} --obs-csv <CSV>.", out_path);
+        return;
+    }
+
     if let Some(csv_path) = get_flag_value(args, "--obs-csv") {
+        let sched_path = get_flag_value(args, "--schedule").unwrap_or_else(|| {
+            fail_exit("Live unblinding requires a pre-registered --schedule <FILE>. Generate one before data collection with: xenolink neuro-loop --register --trials N --out <FILE>".into())
+        });
+        let raw_sched = std::fs::read_to_string(&sched_path)
+            .unwrap_or_else(|e| fail_exit(format!("read '{sched_path}': {e}")));
+        let mut session = ShamBlindedSession::unseal_from_string(&raw_sched)
+            .unwrap_or_else(|e| fail_exit(format!("schedule verification failed: {e:?}")));
         let obs = hardware::parse_neuro_observations_csv(Path::new(&csv_path))
             .unwrap_or_else(|e| fail_exit(e));
-        let usable = obs.len() - (obs.len() % 2);
-        let mut session = ShamBlindedSession::register("HICE-LIVE", usable, 909)
-            .unwrap_or_else(|e| fail_exit(format!("{e:?}")));
-        for row in obs.into_iter().take(usable) {
+        if obs.len() < session.trial_count() {
+            fail_exit(format!(
+                "Observation CSV has {} rows, but pre-registered schedule requires {}",
+                obs.len(),
+                session.trial_count()
+            ));
+        }
+        for row in obs.into_iter().take(session.trial_count()) {
             session
                 .record_observation(row)
                 .unwrap_or_else(|e| fail_exit(format!("{e:?}")));
@@ -1015,8 +1283,10 @@ fn run_neuro_loop(args: &[String]) {
             .unblind_and_evaluate()
             .unwrap_or_else(|e| fail_exit(format!("{e:?}")));
         println!(
-            "[CONJECTURE 5 LIVE: SHAM-BLINDED NEURO-TELEMETRY] {} (n={})",
-            csv_path, report.total_trials
+            "[CONJECTURE 5 LIVE: SHAM-BLINDED NEURO-TELEMETRY] {} (n={}, SHA-256={})",
+            csv_path,
+            report.total_trials,
+            &report.schedule_commitment_sha256[..16]
         );
         println!(
             "  Active phys hits: {} | Sham phys hits: {} | Subj w/ sham or flare: {} => {:?}",
@@ -1029,13 +1299,13 @@ fn run_neuro_loop(args: &[String]) {
     }
 
     if !has_flag(args, "--simulate") {
-        fail_exit("No observations CSV supplied. Pass --obs-csv, or --simulate for the offline benchmark.".into());
+        fail_exit("No live schedule/CSV supplied. Pass --register --out <FILE>, --unblind --schedule <FILE> --obs-csv <CSV>, or --simulate for the offline benchmark.".into());
     }
     println!("[CONJECTURE 5 SIMULATION: CLOSED-LOOP SHAM-BLINDED NEURO-TELEMETRY]");
     let mut session = ShamBlindedSession::register("HICE-SHAM-2026", 8, 909).unwrap();
     println!(
-        "  Pre-registered dummy-load schedule commitment: 0x{:016X}",
-        session.commitment_hash()
+        "  Pre-registered dummy-load schedule SHA-256: {}",
+        session.commitment_sha256()
     );
 
     for i in 0..8 {

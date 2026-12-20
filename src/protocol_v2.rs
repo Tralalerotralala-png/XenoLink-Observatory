@@ -208,7 +208,8 @@ impl Blc1VerificationFilter {
     }
 
     pub fn run_synthetic_injection_recall(min_snr: f64) -> f64 {
-        let synthetic_truth = [NarrowbandHit {
+        let synthetic_truth = [
+            NarrowbandHit {
                 id: "SYN-1".into(),
                 freq_mhz: 1420.410,
                 bandwidth_hz: 2.5,
@@ -234,7 +235,8 @@ impl Blc1VerificationFilter {
                 snr: min_snr + 2.5,
                 seen_in_on_source: true,
                 seen_in_off_source: false,
-            }];
+            },
+        ];
 
         let recovered = synthetic_truth
             .iter()
@@ -309,6 +311,8 @@ pub enum HepSignificanceTier {
 pub struct MultiSensorFusionEngine;
 
 impl MultiSensorFusionEngine {
+    /// Evaluates multi-sensor coincidence using a sliding time window of width `window_ns`
+    /// over sorted trigger timestamps, selecting the strongest multi-modality cluster.
     pub fn evaluate_coincidence(
         triggers: &[SensorTrigger],
         window_ns: u128,
@@ -322,35 +326,58 @@ impl MultiSensorFusionEngine {
             return (HepSignificanceTier::BackgroundOrVetoed, 0.0, flags);
         }
 
-        let t_min = triggers.iter().map(|t| t.timestamp_ns).min().unwrap();
-        let mut distinct_modalities = HashSet::new();
-        let mut z_sum = 0.0;
-        let mut count = 0usize;
+        let mut sorted: Vec<&SensorTrigger> = triggers.iter().collect();
+        sorted.sort_by_key(|t| t.timestamp_ns);
 
-        for trig in triggers {
-            if trig.timestamp_ns.saturating_sub(t_min) <= window_ns
-                && distinct_modalities.insert(trig.modality)
-            {
-                z_sum += trig.sigma_above_baseline;
-                count += 1;
+        let mut best_count = 0usize;
+        let mut best_sigma = f64::NEG_INFINITY;
+        let mut max_single = f64::NEG_INFINITY;
+
+        for (i, anchor) in sorted.iter().enumerate() {
+            if anchor.sigma_above_baseline > max_single {
+                max_single = anchor.sigma_above_baseline;
+            }
+            let t_start = anchor.timestamp_ns;
+            let mut per_modality: Vec<(SensorModality, f64)> = Vec::new();
+            for trig in &sorted[i..] {
+                if trig.timestamp_ns.saturating_sub(t_start) > window_ns {
+                    break;
+                }
+                if let Some((_, existing_sigma)) =
+                    per_modality.iter_mut().find(|(m, _)| *m == trig.modality)
+                {
+                    if trig.sigma_above_baseline > *existing_sigma {
+                        *existing_sigma = trig.sigma_above_baseline;
+                    }
+                } else {
+                    per_modality.push((trig.modality, trig.sigma_above_baseline));
+                }
+            }
+
+            let count = per_modality.len();
+            if count >= 2 {
+                let z_sum: f64 = per_modality.iter().map(|(_, s)| *s).sum();
+                let combined_sigma = z_sum / (count as f64).sqrt();
+                if combined_sigma > best_sigma {
+                    best_sigma = combined_sigma;
+                    best_count = count;
+                }
             }
         }
 
-        if count < 2 {
-            let single = triggers[0].sigma_above_baseline;
-            return (HepSignificanceTier::SingleSensorOutlier, single, flags);
+        if best_count < 2 {
+            return (HepSignificanceTier::SingleSensorOutlier, max_single, flags);
         }
 
-        let combined_sigma = z_sum / (count as f64).sqrt();
-        let tier = if combined_sigma >= 5.0 {
+        let tier = if best_sigma >= 5.0 {
             HepSignificanceTier::ScientificAnomaly5Sigma
-        } else if combined_sigma >= 3.0 {
+        } else if best_sigma >= 3.0 {
             HepSignificanceTier::Ambiguity3Sigma
         } else {
             HepSignificanceTier::BackgroundOrVetoed
         };
 
-        (tier, combined_sigma, flags)
+        (tier, best_sigma, flags)
     }
 }
 
@@ -596,8 +623,13 @@ mod tests {
     }
 
     #[test]
-    fn fusion_escalates_multimodal_5sigma_and_vetoes_adsb() {
+    fn fusion_sliding_window_finds_later_cluster_and_vetoes_adsb() {
         let triggers = vec![
+            SensorTrigger {
+                modality: SensorModality::OpticalVisible,
+                timestamp_ns: 100,
+                sigma_above_baseline: 2.1,
+            },
             SensorTrigger {
                 modality: SensorModality::ThermalLwir,
                 timestamp_ns: 1_000_000,

@@ -36,6 +36,13 @@ with tempfile.TemporaryDirectory() as tmp:
         root.update()
         assert badge.tip is not None, key
         badge._hide()
+    assert set(gui.QUICK_ACTION_HELP.keys()) == set(app.quick_buttons.keys())
+    assert set(gui.QUICK_ACTION_HELP.keys()) == set(app.quick_tips.keys())
+    for key, tip in app.quick_tips.items():
+        tip._show()
+        root.update()
+        assert tip.tip is not None, f"quick tip missing for {key}"
+        tip._hide()
     app.nav["geoscape"].invoke()
     root.update()
     for key in gui.TOOLS:
@@ -52,12 +59,16 @@ with tempfile.TemporaryDirectory() as tmp:
             field.insert(0, "999")
         if key == "field-watch":
             app.option.set(True)
-        app.run_button.invoke()
+        if getattr(app, "benchmark_button", None) is not None:
+            app.benchmark_button.invoke()
+        else:
+            app.run_button.invoke()
         wait_for(lambda: not app.events.empty() or app.busy is None)
         if app.busy:
             wait_for(lambda: app.busy is None)
         result = app.results[key]
         assert result.startswith("Completed"), result
+        assert "PLAIN-ENGLISH SUMMARY" in result, f"missing summary for {key}"
         if key == "seti-scan":
             assert "No eligible candidate" in result
         if key == "field-watch":

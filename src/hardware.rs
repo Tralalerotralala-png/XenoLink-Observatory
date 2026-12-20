@@ -1,4 +1,4 @@
-//! Hardware drivers, OS/device entropy readers, live ADS-B client, and CSV/IQ parsers.
+//! Hardware drivers, OS/device entropy readers, live ADS-B client, waterfall FFT DSP, and CSV/IQ parsers.
 //!
 //! Pure `std` Rust with zero external crate dependencies.
 
@@ -214,17 +214,17 @@ pub fn cu8_bytes_to_iq(raw: &[u8]) -> Vec<(f64, f64)> {
         .collect()
 }
 
-/// Runs a Hann-windowed radix-2 complex FFT over captured IQ samples (up to 4096 samples,
-/// truncated to the largest power of two) and extracts narrowband peaks above `min_snr` along
-/// with a postage-stamp capture.
-pub fn extract_narrowband_hits(
+/// Runs a Hann-windowed radix-2 complex FFT over captured IQ samples (using multi-slice
+/// waterfall integration when `iq.len() >= 2 * fft_size`), removes DC offset, masks bin 0,
+/// and estimates **per-peak linear Doppler drift** across time slices.
+pub fn extract_waterfall_hits(
     iq: &[(f64, f64)],
     center_freq_mhz: f64,
     sample_rate_hz: f64,
     min_snr: f64,
+    requested_fft_size: usize,
 ) -> (Vec<NarrowbandHit>, VoltagePostageStamp) {
-    let raw_n = iq.len().min(4096);
-    if raw_n < 8 || sample_rate_hz <= 0.0 {
+    if iq.len() < 8 || sample_rate_hz <= 0.0 {
         return (
             Vec::new(),
             VoltagePostageStamp {
@@ -236,48 +236,93 @@ pub fn extract_narrowband_hits(
             },
         );
     }
-    // Truncate to largest power of two <= raw_n for O(N log N) radix-2 Cooley-Tukey FFT.
-    let n = 1usize << (usize::BITS - 1 - raw_n.leading_zeros());
 
-    // Apply Hann window and compute in-place radix-2 FFT power spectrum.
-    let mut buf: Vec<(f64, f64)> = iq[..n]
-        .iter()
-        .enumerate()
-        .map(|(t, &(re, im))| {
-            let w = 0.5 * (1.0 - (2.0 * PI * (t as f64) / ((n - 1) as f64)).cos());
-            (re * w, im * w)
-        })
+    let capped_req = requested_fft_size.clamp(8, 262_144);
+    let max_fit = iq.len().min(capped_req);
+    let fft_n = 1usize << (usize::BITS - 1 - max_fit.leading_zeros());
+    let num_slices = (iq.len() / fft_n).clamp(1, 64);
+    let total_used = fft_n * num_slices;
+    let bin_bw_hz = sample_rate_hz / (fft_n as f64);
+    let slice_dt_s = (fft_n as f64) / sample_rate_hz;
+
+    // Precompute Hann window once for all slices.
+    let denom = (fft_n - 1).max(1) as f64;
+    let window: Vec<f64> = (0..fft_n)
+        .map(|t| 0.5 * (1.0 - (2.0 * PI * (t as f64) / denom).cos()))
         .collect();
-    fft_radix2(&mut buf);
-    let power: Vec<f64> = buf.iter().map(|&(re, im)| re * re + im * im).collect();
 
-    // Estimate noise floor using median power (robust against strong narrowband spikes).
-    let mut sorted = power.clone();
+    // Compute power spectra for each time slice (with DC mean subtraction).
+    let mut slice_powers: Vec<Vec<f64>> = Vec::with_capacity(num_slices);
+    let mut mean_power = vec![0.0f64; fft_n];
+
+    for s in 0..num_slices {
+        let seg = &iq[s * fft_n..(s + 1) * fft_n];
+        let mut sum_re = 0.0;
+        let mut sum_im = 0.0;
+        for &(re, im) in seg {
+            sum_re += re;
+            sum_im += im;
+        }
+        let inv = 1.0 / (fft_n as f64);
+        let mean_re = sum_re * inv;
+        let mean_im = sum_im * inv;
+
+        let mut buf: Vec<(f64, f64)> = seg
+            .iter()
+            .zip(window.iter())
+            .map(|(&(re, im), &w)| ((re - mean_re) * w, (im - mean_im) * w))
+            .collect();
+        fft_radix2(&mut buf);
+
+        let mut pwr = Vec::with_capacity(fft_n);
+        for (k, &(re, im)) in buf.iter().enumerate() {
+            let p = re * re + im * im;
+            pwr.push(p);
+            mean_power[k] += p;
+        }
+        slice_powers.push(pwr);
+    }
+
+    for p in &mut mean_power {
+        *p /= num_slices as f64;
+    }
+
+    // Mask DC spike bin (k == 0) using neighbor average so LO leakage never dominates.
+    if fft_n >= 4 {
+        mean_power[0] = 0.5 * (mean_power[1] + mean_power[fft_n - 1]);
+    }
+
+    let mut sorted = mean_power.clone();
     sorted.sort_by(|a, b| a.total_cmp(b));
     let median = sorted[sorted.len() / 2].max(1e-18);
-    let bin_bw_hz = sample_rate_hz / (n as f64);
-
-    // Split capture in half to estimate linear frequency drift rate across the window.
-    let drift_est = estimate_peak_drift_hz_per_s(&iq[..n], sample_rate_hz);
 
     let mut hits = Vec::new();
-    for k in 0..n {
-        let p = power[k];
-        let prev = power[(k + n - 1) % n];
-        let next = power[(k + 1) % n];
+    for k in 1..fft_n {
+        let p = mean_power[k];
+        let prev = mean_power[(k + fft_n - 1) % fft_n];
+        let next = mean_power[(k + 1) % fft_n];
         let snr = p / median;
         if snr >= min_snr && p >= prev && p >= next {
-            let signed_k = if k <= n / 2 {
+            // Parabolic sub-bin interpolation on the mean spectrum for accurate center frequency.
+            let delta = parabolic_peak_offset(prev, p, next);
+            let signed_k = if k <= fft_n / 2 {
                 k as f64
             } else {
-                (k as f64) - (n as f64)
+                (k as f64) - (fft_n as f64)
             };
-            let freq_hz = center_freq_mhz * 1e6 + signed_k * bin_bw_hz;
+            let freq_hz = center_freq_mhz * 1e6 + (signed_k + delta) * bin_bw_hz;
+
+            let drift_hz_per_s = if num_slices >= 2 {
+                estimate_bin_drift_across_slices(&slice_powers, k, bin_bw_hz, slice_dt_s)
+            } else {
+                estimate_single_slice_drift_fft(&iq[..fft_n], k, sample_rate_hz)
+            };
+
             hits.push(NarrowbandHit {
                 id: format!("SDR-BIN-{k}"),
                 freq_mhz: freq_hz / 1e6,
                 bandwidth_hz: bin_bw_hz,
-                drift_hz_per_s: drift_est,
+                drift_hz_per_s,
                 snr,
                 seen_in_on_source: true,
                 seen_in_off_source: false,
@@ -294,8 +339,8 @@ pub fn extract_narrowband_hits(
         hit_id: stamp_id,
         center_freq_mhz,
         channel_bw_hz: bin_bw_hz,
-        sample_count: n,
-        iq_samples: iq[..n.min(64)]
+        sample_count: total_used,
+        iq_samples: iq[..total_used.min(64)]
             .iter()
             .map(|&(re, im)| (re as f32, im as f32))
             .collect(),
@@ -303,8 +348,128 @@ pub fn extract_narrowband_hits(
     (hits, stamp)
 }
 
+/// Backward-compatible single-call narrowband extractor (auto-selects up to 65,536-pt FFT).
+pub fn extract_narrowband_hits(
+    iq: &[(f64, f64)],
+    center_freq_mhz: f64,
+    sample_rate_hz: f64,
+    min_snr: f64,
+) -> (Vec<NarrowbandHit>, VoltagePostageStamp) {
+    extract_waterfall_hits(iq, center_freq_mhz, sample_rate_hz, min_snr, 65_536)
+}
+
+fn parabolic_peak_offset(prev: f64, center: f64, next: f64) -> f64 {
+    let a = prev.max(1e-30).ln();
+    let b = center.max(1e-30).ln();
+    let c = next.max(1e-30).ln();
+    let denom = a - 2.0 * b + c;
+    if denom.abs() < 1e-12 {
+        0.0
+    } else {
+        (0.5 * (a - c) / denom).clamp(-0.5, 0.5)
+    }
+}
+
+/// Tracks a specific peak bin `center_k` across waterfall time slices using a local
+/// search window and fits a linear slope (Hz/s) via ordinary least squares.
+fn estimate_bin_drift_across_slices(
+    slices: &[Vec<f64>],
+    center_k: usize,
+    bin_bw_hz: f64,
+    slice_dt_s: f64,
+) -> f64 {
+    let m = slices.len();
+    if m < 2 || slice_dt_s <= 0.0 {
+        return 0.0;
+    }
+    let n = slices[0].len();
+    let search_radius: isize = 4;
+
+    let mut sum_t = 0.0;
+    let mut sum_f = 0.0;
+    let mut sum_tt = 0.0;
+    let mut sum_tf = 0.0;
+
+    for (s_idx, pwr) in slices.iter().enumerate() {
+        let mut best_off = 0isize;
+        let mut best_p = -1.0f64;
+        for off in -search_radius..=search_radius {
+            let idx = ((center_k as isize + off).rem_euclid(n as isize)) as usize;
+            if pwr[idx] > best_p {
+                best_p = pwr[idx];
+                best_off = off;
+            }
+        }
+        let k_best = ((center_k as isize + best_off).rem_euclid(n as isize)) as usize;
+        let sub = parabolic_peak_offset(
+            pwr[(k_best + n - 1) % n],
+            pwr[k_best],
+            pwr[(k_best + 1) % n],
+        );
+        let t = (s_idx as f64) * slice_dt_s;
+        let f_rel = (best_off as f64 + sub) * bin_bw_hz;
+        sum_t += t;
+        sum_f += f_rel;
+        sum_tt += t * t;
+        sum_tf += t * f_rel;
+    }
+
+    let mf = m as f64;
+    let den = mf * sum_tt - sum_t * sum_t;
+    if den.abs() < 1e-18 {
+        0.0
+    } else {
+        (mf * sum_tf - sum_t * sum_f) / den
+    }
+}
+
+/// Fast O(N log N) two-half drift estimator used when only a single FFT slice is available.
+fn estimate_single_slice_drift_fft(
+    iq: &[(f64, f64)],
+    center_k: usize,
+    sample_rate_hz: f64,
+) -> f64 {
+    let half = iq.len() / 2;
+    if half < 8 || !half.is_power_of_two() || sample_rate_hz <= 0.0 {
+        return 0.0;
+    }
+    let dt = (half as f64) / sample_rate_hz;
+    let bin_bw = sample_rate_hz / (half as f64);
+    let approx_k = (center_k / 2).min(half - 1);
+
+    let peak_near = |slice: &[(f64, f64)]| -> f64 {
+        let mut buf: Vec<(f64, f64)> = slice.to_vec();
+        fft_radix2(&mut buf);
+        let pwr: Vec<f64> = buf.iter().map(|&(r, i)| r * r + i * i).collect();
+        let mut best_k = approx_k;
+        let mut best_p = -1.0f64;
+        for off in -2isize..=2isize {
+            let idx = ((approx_k as isize + off).rem_euclid(half as isize)) as usize;
+            if pwr[idx] > best_p {
+                best_p = pwr[idx];
+                best_k = idx;
+            }
+        }
+        let sub = parabolic_peak_offset(
+            pwr[(best_k + half - 1) % half],
+            pwr[best_k],
+            pwr[(best_k + 1) % half],
+        );
+        let signed = if best_k <= half / 2 {
+            best_k as f64
+        } else {
+            (best_k as f64) - (half as f64)
+        };
+        signed + sub
+    };
+
+    let f1 = peak_near(&iq[..half]);
+    let f2 = peak_near(&iq[half..half * 2]);
+    ((f2 - f1) * bin_bw) / dt
+}
+
 /// In-place iterative radix-2 Cooley-Tukey FFT (`buf.len()` must be a power of two).
-fn fft_radix2(buf: &mut [(f64, f64)]) {
+pub fn fft_radix2(buf: &mut [(f64, f64)]) {
     let n = buf.len();
     if n <= 1 {
         return;
@@ -347,47 +512,6 @@ fn fft_radix2(buf: &mut [(f64, f64)]) {
     }
 }
 
-fn estimate_peak_drift_hz_per_s(iq: &[(f64, f64)], sample_rate_hz: f64) -> f64 {
-    let half = iq.len() / 2;
-    if half < 8 || sample_rate_hz <= 0.0 {
-        return 0.0;
-    }
-    let dt = (half as f64) / sample_rate_hz;
-    let peak_bin = |slice: &[(f64, f64)]| -> usize {
-        let m = slice.len();
-        let inv_m = 1.0 / (m as f64);
-        let mut best_k = 0usize;
-        let mut best_p = -1.0f64;
-        for k in 0..m {
-            let mut s_re = 0.0;
-            let mut s_im = 0.0;
-            for (t, &(re, im)) in slice.iter().enumerate() {
-                let angle = -2.0 * PI * (k as f64) * (t as f64) * inv_m;
-                let (sin_a, cos_a) = angle.sin_cos();
-                s_re += re * cos_a - im * sin_a;
-                s_im += re * sin_a + im * cos_a;
-            }
-            let p = s_re * s_re + s_im * s_im;
-            if p > best_p {
-                best_p = p;
-                best_k = k;
-            }
-        }
-        best_k
-    };
-    let k1 = peak_bin(&iq[..half]);
-    let k2 = peak_bin(&iq[half..half * 2]);
-    let signed = |k: usize| -> f64 {
-        if k <= half / 2 {
-            k as f64
-        } else {
-            (k as f64) - (half as f64)
-        }
-    };
-    let df_hz = (signed(k2) - signed(k1)) * (sample_rate_hz / (half as f64));
-    df_hz / dt
-}
-
 // ============================================================================
 // Bidirectional TCP Optical / Serial Bridge Transceiver
 // ============================================================================
@@ -413,6 +537,19 @@ impl TcpOpticalTransceiver {
             stream,
             label: addr.to_string(),
         })
+    }
+
+    /// Reads up to `max_bytes` available from the peer within the socket read timeout
+    /// (returns empty `Vec` on timeout/EOF without failing).
+    pub fn receive_available(&mut self, max_bytes: usize) -> Vec<u8> {
+        let mut buf = vec![0u8; max_bytes];
+        match self.stream.read(&mut buf) {
+            Ok(n) => {
+                buf.truncate(n);
+                buf
+            }
+            Err(_) => Vec::new(),
+        }
     }
 }
 
@@ -532,12 +669,21 @@ impl TransportChannel for FileStreamChannel {
 }
 
 // ============================================================================
-// Live dump1090 / readsb ADS-B Receiver Client
+// Live dump1090 / readsb ADS-B Receiver Client + 3D Sightline Cone Veto
 // ============================================================================
 
-/// Fetches live aircraft count from a local `dump1090` or `readsb` HTTP receiver
+#[derive(Debug, Clone)]
+pub struct AircraftTrack {
+    pub hex: String,
+    pub flight: Option<String>,
+    pub lat_deg: Option<f64>,
+    pub lon_deg: Option<f64>,
+    pub alt_baro_m: Option<f64>,
+}
+
+/// Fetches parsed aircraft tracks from a local `dump1090` or `readsb` HTTP receiver
 /// (e.g. `127.0.0.1:8080`, requesting `GET /data/aircraft.json`).
-pub fn fetch_dump1090_adsb(addr: &str) -> Result<usize, String> {
+pub fn fetch_dump1090_aircraft(addr: &str) -> Result<Vec<AircraftTrack>, String> {
     let sock_addr = addr
         .to_socket_addrs()
         .map_err(|e| format!("resolve dump1090 '{addr}': {e}"))?
@@ -570,13 +716,157 @@ pub fn fetch_dump1090_adsb(addr: &str) -> Result<usize, String> {
         return Err(format!("dump1090 returned non-200 HTTP status: '{status_line}'"));
     }
 
-    // Minimal dependency-free count of `"hex"` entries inside `"aircraft":[...]`.
-    let aircraft_section = body
+    parse_dump1090_json_tracks(body)
+}
+
+/// Convenience wrapper returning total aircraft count from `dump1090`.
+pub fn fetch_dump1090_adsb(addr: &str) -> Result<usize, String> {
+    Ok(fetch_dump1090_aircraft(addr)?.len())
+}
+
+fn parse_dump1090_json_tracks(body: &str) -> Result<Vec<AircraftTrack>, String> {
+    let key_idx = body
         .find("\"aircraft\"")
-        .map(|idx| &body[idx..])
         .ok_or_else(|| "missing 'aircraft' array in dump1090 JSON".to_string())?;
-    let count = aircraft_section.matches("\"hex\"").count();
-    Ok(count)
+    let after_key = &body[key_idx + "\"aircraft\"".len()..];
+    let arr_start = after_key
+        .find('[')
+        .ok_or_else(|| "missing '[' for aircraft array".to_string())?;
+    let bytes = &after_key.as_bytes()[arr_start..];
+
+    let mut tracks = Vec::new();
+    let mut depth = 0i32;
+    let mut obj_start: Option<usize> = None;
+    let mut in_str = false;
+    let mut escape = false;
+
+    for (i, &b) in bytes.iter().enumerate() {
+        if in_str {
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'{' => {
+                if depth == 0 {
+                    obj_start = Some(i);
+                }
+                depth += 1;
+            }
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    if let Some(s) = obj_start.take() {
+                        let obj = &after_key[arr_start + s..=arr_start + i];
+                        if let Some(hex) = json_extract_str(obj, "hex") {
+                            let flight = json_extract_str(obj, "flight").map(|f| f.trim().to_string());
+                            let lat_deg = json_extract_f64(obj, "lat");
+                            let lon_deg = json_extract_f64(obj, "lon");
+                            let alt_ft = json_extract_f64(obj, "alt_baro")
+                                .or_else(|| json_extract_f64(obj, "alt_geom"))
+                                .or_else(|| json_extract_f64(obj, "altitude"));
+                            let alt_baro_m = alt_ft.map(|ft| ft * 0.3048);
+                            tracks.push(AircraftTrack {
+                                hex,
+                                flight,
+                                lat_deg,
+                                lon_deg,
+                                alt_baro_m,
+                            });
+                        }
+                    }
+                }
+            }
+            b']' if depth == 0 => break,
+            _ => {}
+        }
+    }
+    Ok(tracks)
+}
+
+fn json_extract_str(obj: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let pos = obj.find(&needle)?;
+    let rest = obj[pos + needle.len()..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
+fn json_extract_f64(obj: &str, key: &str) -> Option<f64> {
+    let needle = format!("\"{key}\"");
+    let pos = obj.find(&needle)?;
+    let rest = obj[pos + needle.len()..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit() && c != '.' && c != '-' && c != '+' && c != 'e' && c != 'E')
+        .unwrap_or(rest.len());
+    if end == 0 {
+        return None;
+    }
+    rest[..end].parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+/// Checks whether any ADS-B aircraft track with 3D coordinates falls inside an angular cone
+/// (`cone_deg`) around any observed `SightlineRay` from the station's geodetic position.
+pub fn adsb_matches_sightline<'a>(
+    tracks: &'a [AircraftTrack],
+    station_lat_deg: f64,
+    station_lon_deg: f64,
+    station_alt_m: f64,
+    rays: &[SightlineRay],
+    cone_deg: f64,
+) -> Option<(&'a AircraftTrack, f64)> {
+    if rays.is_empty() {
+        return None;
+    }
+    let cos_thresh = cone_deg.clamp(0.1, 90.0).to_radians().cos();
+    let lat_rad = station_lat_deg.to_radians();
+    let meters_per_deg_lat = 111_132.92;
+    let meters_per_deg_lon = 111_412.84 * lat_rad.cos();
+
+    let mut best_match: Option<(&'a AircraftTrack, f64)> = None;
+
+    for tr in tracks {
+        let (Some(lat), Some(lon)) = (tr.lat_deg, tr.lon_deg) else {
+            continue;
+        };
+        let alt = tr.alt_baro_m.unwrap_or(10_000.0);
+        let ac_enu = [
+            (lon - station_lon_deg) * meters_per_deg_lon,
+            (lat - station_lat_deg) * meters_per_deg_lat,
+            alt - station_alt_m,
+        ];
+
+        for ray in rays {
+            let v = [
+                ac_enu[0] - ray.origin_enu_m[0],
+                ac_enu[1] - ray.origin_enu_m[1],
+                ac_enu[2] - ray.origin_enu_m[2],
+            ];
+            let v_norm = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+            let u = ray.unit_dir;
+            let u_norm = (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt();
+            if v_norm < 1.0 || u_norm < 1e-12 {
+                continue;
+            }
+            let dot = (v[0] * u[0] + v[1] * u[1] + v[2] * u[2]) / (v_norm * u_norm);
+            if dot >= cos_thresh {
+                let ang_deg = dot.clamp(-1.0, 1.0).acos().to_degrees();
+                if best_match.is_none_or(|(_, best_ang)| ang_deg < best_ang) {
+                    best_match = Some((tr, ang_deg));
+                }
+            }
+        }
+    }
+    best_match
 }
 
 // ============================================================================
@@ -649,21 +939,34 @@ pub fn parse_narrowband_hits_csv(path: &Path) -> Result<Vec<NarrowbandHit>, Stri
     Ok(hits)
 }
 
-/// Loads a raw interleaved `cu8` IQ capture file and extracts real narrowband hits.
+/// Loads a raw interleaved `cu8` IQ capture file and extracts narrowband hits using
+/// multi-slice waterfall FFT with configurable `fft_size`.
+pub fn parse_iq_cu8_file_with_fft(
+    path: &Path,
+    center_freq_mhz: f64,
+    sample_rate_hz: f64,
+    min_snr: f64,
+    fft_size: usize,
+) -> Result<(Vec<NarrowbandHit>, VoltagePostageStamp), String> {
+    let raw = fs::read(path).map_err(|e| format!("read IQ file '{}': {e}", path.display()))?;
+    let iq = cu8_bytes_to_iq(&raw);
+    Ok(extract_waterfall_hits(
+        &iq,
+        center_freq_mhz,
+        sample_rate_hz,
+        min_snr,
+        fft_size,
+    ))
+}
+
+/// Loads a raw interleaved `cu8` IQ capture file with default 65,536-pt FFT.
 pub fn parse_iq_cu8_file(
     path: &Path,
     center_freq_mhz: f64,
     sample_rate_hz: f64,
     min_snr: f64,
 ) -> Result<(Vec<NarrowbandHit>, VoltagePostageStamp), String> {
-    let raw = fs::read(path).map_err(|e| format!("read IQ file '{}': {e}", path.display()))?;
-    let iq = cu8_bytes_to_iq(&raw);
-    Ok(extract_narrowband_hits(
-        &iq,
-        center_freq_mhz,
-        sample_rate_hz,
-        min_snr,
-    ))
+    parse_iq_cu8_file_with_fft(path, center_freq_mhz, sample_rate_hz, min_snr, 65_536)
 }
 
 fn parse_modality(s: &str) -> Result<SensorModality, String> {
@@ -898,7 +1201,10 @@ mod tests {
         let path = dir.join("stream.bin");
 
         let mut writer = FileStreamChannel::open_read_write(&path).unwrap();
-        let bits = vec![true, false, true, true, false, false, true, false, true, true, false, true, false, false, false, true];
+        let bits = vec![
+            true, false, true, true, false, false, true, false, true, true, false, true, false,
+            false, false, true,
+        ];
         let receipt = writer.transmit(&bits).unwrap();
         assert_eq!(receipt.bytes_emitted, 2);
 
@@ -944,9 +1250,15 @@ mod tests {
             sock.read_exact(&mut cmd1).unwrap();
             sock.read_exact(&mut cmd2).unwrap();
             assert_eq!(cmd1[0], 0x01);
-            assert_eq!(u32::from_be_bytes([cmd1[1], cmd1[2], cmd1[3], cmd1[4]]), 1_420_405_751);
+            assert_eq!(
+                u32::from_be_bytes([cmd1[1], cmd1[2], cmd1[3], cmd1[4]]),
+                1_420_405_751
+            );
             assert_eq!(cmd2[0], 0x02);
-            assert_eq!(u32::from_be_bytes([cmd2[1], cmd2[2], cmd2[3], cmd2[4]]), 128_000);
+            assert_eq!(
+                u32::from_be_bytes([cmd2[1], cmd2[2], cmd2[3], cmd2[4]]),
+                128_000
+            );
 
             sock.write_all(&server_iq).unwrap();
         });
@@ -980,7 +1292,10 @@ mod tests {
         });
 
         let mut tx = TcpOpticalTransceiver::connect(&addr, Duration::from_secs(3)).unwrap();
-        let bits = vec![true, false, true, false, true, true, false, false, false, true, true, true, false, false, true, false];
+        let bits = vec![
+            true, false, true, false, true, true, false, false, false, true, true, true, false,
+            false, true, false,
+        ];
         let receipt = tx.transmit(&bits).unwrap();
         assert_eq!(receipt.bytes_emitted, 2);
         let echoed = tx.receive(2).unwrap();
@@ -989,20 +1304,31 @@ mod tests {
     }
 
     #[test]
-    fn dump1090_adsb_client_counts_aircraft() {
+    fn dump1090_adsb_client_parses_tracks_and_cone_veto() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         let server = thread::spawn(move || {
             let (mut sock, _) = listener.accept().unwrap();
             let mut req = [0u8; 256];
             let _ = sock.read(&mut req);
-            let body = r#"{"now":1,"aircraft":[{"hex":"a1b2c3"},{"hex":"d4e5f6"}]}"#;
+            let body = r#"{"now":1,"aircraft":[{"hex":"a1b2c3","flight":"UAL123 ","lat":20.68,"lon":-101.35,"alt_baro":10000},{"hex":"d4e5f6","lat":22.0,"lon":-103.0,"alt_baro":35000}]}"#;
             let resp = format!("HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n{body}");
             sock.write_all(resp.as_bytes()).unwrap();
         });
-        let count = fetch_dump1090_adsb(&addr).unwrap();
+        let tracks = fetch_dump1090_aircraft(&addr).unwrap();
         server.join().unwrap();
-        assert_eq!(count, 2);
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].hex, "a1b2c3");
+        assert_eq!(tracks[0].flight.as_deref(), Some("UAL123"));
+
+        // Ray pointing straight north-up toward the first aircraft vs. far away.
+        let ray_north = SightlineRay::from_az_el([0.0, 0.0, 0.0], 90.0, 45.0);
+        let matched = adsb_matches_sightline(&tracks, 20.67, -101.35, 1700.0, &[ray_north], 25.0);
+        assert!(matched.is_some());
+        assert_eq!(matched.unwrap().0.hex, "a1b2c3");
+
+        let ray_south = SightlineRay::from_az_el([0.0, 0.0, 0.0], 270.0, 45.0);
+        assert!(adsb_matches_sightline(&tracks, 20.67, -101.35, 1700.0, &[ray_south], 15.0).is_none());
     }
 
     #[test]

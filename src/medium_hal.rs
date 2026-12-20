@@ -6,6 +6,8 @@ use crate::SplitMix64;
 use std::collections::VecDeque;
 use std::error::Error;
 use std::fmt;
+use std::fs::File;
+use std::io::Read;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -188,6 +190,7 @@ pub enum EntropySourceMode {
 pub struct QuantumEntropyBus {
     mode: EntropySourceMode,
     device_path: Option<PathBuf>,
+    device_file: Option<File>,
     rng: SplitMix64,
     injected_anomaly: VecDeque<u8>,
 }
@@ -203,6 +206,7 @@ impl QuantumEntropyBus {
         Self {
             mode,
             device_path: None,
+            device_file: None,
             rng: SplitMix64::new(seed),
             injected_anomaly: VecDeque::new(),
         }
@@ -212,6 +216,7 @@ impl QuantumEntropyBus {
         Self {
             mode: EntropySourceMode::OsCsprng,
             device_path: Some(path.into()),
+            device_file: None,
             rng: SplitMix64::new(0x517C_C1B7_2722_0A95),
             injected_anomaly: VecDeque::new(),
         }
@@ -221,27 +226,50 @@ impl QuantumEntropyBus {
         self.injected_anomaly.extend(payload.iter().copied());
     }
 
-    pub fn sample_raw_bits(&mut self, n_bits: usize) -> Vec<bool> {
+    /// Samples `n_bits` from the configured entropy source, propagating I/O errors cleanly.
+    pub fn try_sample_raw_bits(&mut self, n_bits: usize) -> Result<Vec<bool>, HalError> {
         let byte_count = n_bits.div_ceil(8);
-        let bytes = self.receive(byte_count).unwrap_or_default();
+        let bytes = self.receive(byte_count)?;
         let mut bits = RosettaCompiler::bytes_to_bits(&bytes);
         bits.truncate(n_bits);
-        bits
+        Ok(bits)
     }
 
-    fn sample_jitter_byte(&mut self) -> u8 {
-        let mut acc: u8 = 0;
-        for bit_idx in 0..8 {
-            let t0 = Instant::now();
-            let mut mix = self.rng.next_u64();
-            for _ in 0..16 {
-                mix = mix.rotate_left(7) ^ 0xA5A5_5A5A;
-            }
-            let elapsed = t0.elapsed().as_nanos() as u64 ^ mix;
-            let bit = ((elapsed ^ (elapsed >> 3) ^ (elapsed >> 7)) & 1) as u8;
-            acc |= bit << bit_idx;
+    pub fn sample_raw_bits(&mut self, n_bits: usize) -> Vec<bool> {
+        self.try_sample_raw_bits(n_bits).unwrap_or_default()
+    }
+
+    /// Samples a single raw timing-jitter bit from pure OS monotonic clock deltas
+    /// (zero PRNG mixing).
+    fn sample_raw_jitter_bit() -> u8 {
+        let t0 = Instant::now();
+        let mut acc = 0x5A5A_A5A5u64;
+        for step in 0..32u64 {
+            acc = std::hint::black_box(acc.rotate_left(5).wrapping_add(step ^ 0x9E37));
         }
-        acc
+        let _ = std::hint::black_box(acc);
+        let ns = t0.elapsed().as_nanos() as u64;
+        ((ns ^ (ns >> 1) ^ (ns >> 2) ^ (ns >> 4)) & 1) as u8
+    }
+
+    /// Collects one byte of hardware timing jitter using Von Neumann debiasing
+    /// (with bounded fallback so coarse-timer VMs cannot livelock).
+    fn sample_jitter_byte() -> u8 {
+        let mut out: u8 = 0;
+        for bit_idx in 0..8 {
+            let mut chosen: Option<u8> = None;
+            for _ in 0..16 {
+                let a = Self::sample_raw_jitter_bit();
+                let b = Self::sample_raw_jitter_bit();
+                if a != b {
+                    chosen = Some(a);
+                    break;
+                }
+            }
+            let bit = chosen.unwrap_or_else(Self::sample_raw_jitter_bit);
+            out |= bit << bit_idx;
+        }
+        out
     }
 }
 
@@ -271,8 +299,21 @@ impl TransportChannel for QuantumEntropyBus {
         }
         if remaining > 0 {
             if let Some(path) = &self.device_path {
+                if self.device_file.is_none() {
+                    let f = File::open(path).map_err(|e| {
+                        HalError::Io(format!("cannot open entropy device '{}': {e}", path.display()))
+                    })?;
+                    self.device_file = Some(f);
+                }
                 let mut buf = vec![0u8; remaining];
-                hardware::read_device_entropy(path, &mut buf).map_err(HalError::Io)?;
+                let file = self.device_file.as_mut().expect("opened device file");
+                file.read_exact(&mut buf).map_err(|e| {
+                    HalError::Io(format!(
+                        "cannot read {} bytes from '{}': {e}",
+                        remaining,
+                        path.display()
+                    ))
+                })?;
                 out.extend_from_slice(&buf);
             } else {
                 match self.mode {
@@ -283,7 +324,7 @@ impl TransportChannel for QuantumEntropyBus {
                     }
                     EntropySourceMode::HardwareTimingJitter => {
                         for _ in 0..remaining {
-                            out.push(self.sample_jitter_byte());
+                            out.push(Self::sample_jitter_byte());
                         }
                     }
                     EntropySourceMode::Simulated { .. } => {

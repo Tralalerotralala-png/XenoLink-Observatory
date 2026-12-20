@@ -17,6 +17,67 @@ VOYAGER_SHA256 = "c9a9a54f4140e3754ffb2455fae4eeb2eb70c8207123116ee953e4fce15c36
 MAX_ARCHIVE_BYTES = 512 * 1024 * 1024
 
 
+def _track_drifting_signal(power, fch1, foff, tsamp):
+    """Find the strongest linearly drifting narrowband track across a 2D waterfall.
+
+    Uses the fast per-row argmax path when a single dominant carrier tracks cleanly,
+    and falls back to a multi-peak de-drifting trajectory search when strong RFI or
+    multiple signals cause single-bin argmax to jump between unrelated frequencies.
+    """
+    n_rows, n_chans = power.shape
+    seconds = np.arange(n_rows, dtype=np.float64) * tsamp
+    foff_hz = foff * 1e6
+
+    peaks = np.nanargmax(power, axis=1)
+    hz = (fch1 + peaks * foff) * 1e6
+    if n_rows < 2:
+        return peaks, hz, 0.0, 0.0, "single-row"
+
+    slope, intercept = np.polyfit(seconds, hz, 1)
+    residual = float(np.max(np.abs(hz - intercept - slope * seconds)))
+    clean_tol_hz = max(3.0 * abs(foff_hz), 15.0)
+    if residual <= clean_tol_hz:
+        return peaks, hz, float(slope), residual, "direct-argmax"
+
+    # Multi-signal / RFI fallback: normalize each row to SNR and score linear tracks
+    # seeded by the top-K local peaks in the first and last rows.
+    row_med = np.nanmedian(power, axis=1, keepdims=True)
+    row_mad = np.nanmedian(np.abs(power - row_med), axis=1, keepdims=True)
+    row_scale = np.where(row_mad > 0.0, row_mad * 1.4826, 1.0)
+    snr = np.nan_to_num((power - row_med) / row_scale, nan=-1e9)
+
+    k = min(32, n_chans)
+    top_first = np.argpartition(snr[0], -k)[-k:]
+    top_last = np.argpartition(snr[-1], -k)[-k:]
+    # Also include each row's global max at endpoints in case of ties.
+    t_frac = np.linspace(0.0, 1.0, n_rows)
+
+    best_score = -np.inf
+    best_bins = peaks
+    for b0 in top_first:
+        for b1 in top_last:
+            interp = np.rint(b0 + (b1 - b0) * t_frac).astype(np.int64)
+            interp = np.clip(interp, 0, n_chans - 1)
+            # Allow ±1 bin local refinement per row along the candidate track.
+            refined = np.empty(n_rows, dtype=np.int64)
+            score = 0.0
+            for r in range(n_rows):
+                lo = max(0, int(interp[r]) - 1)
+                hi = min(n_chans, int(interp[r]) + 2)
+                local_off = int(np.argmax(snr[r, lo:hi]))
+                b = lo + local_off
+                refined[r] = b
+                score += float(snr[r, b])
+            if score > best_score:
+                best_score = score
+                best_bins = refined
+
+    hz = (fch1 + best_bins * foff) * 1e6
+    slope, intercept = np.polyfit(seconds, hz, 1)
+    residual = float(np.max(np.abs(hz - intercept - slope * seconds)))
+    return best_bins, hz, float(slope), residual, "dedrift-track"
+
+
 def replay(args):
     file_path = None
     expected_sha = None
@@ -44,11 +105,17 @@ def replay(args):
     using_default_download = file_path is None
     if using_default_download:
         with urllib.request.urlopen(VOYAGER_URL, timeout=30) as stream:
-            raw = stream.read(50549228)
+            raw = stream.read(50549228 + 1)
+        if len(raw) > 50549228:
+            raise ValueError("Remote Voyager archive exceeded expected size.")
         expected_sha = expected_sha or VOYAGER_SHA256
     else:
         with open(file_path, "rb") as stream:
-            raw = stream.read(MAX_ARCHIVE_BYTES)
+            raw = stream.read(MAX_ARCHIVE_BYTES + 1)
+        if len(raw) > MAX_ARCHIVE_BYTES:
+            raise ValueError(
+                f"HDF5 file '{file_path}' exceeds the {MAX_ARCHIVE_BYTES // (1024 * 1024)} MiB safety limit."
+            )
 
     actual_sha = hashlib.sha256(raw).hexdigest()
     if expected_sha and actual_sha != expected_sha:
@@ -73,7 +140,7 @@ def replay(args):
             center = power.shape[1] // 2
             half = mask_center // 2
             power[:, center - half : center - half + mask_center] = np.nan
-        peaks = np.nanargmax(power, axis=1)
+
         fch1 = float(a.get("fch1", 0.0))
         foff = float(a.get("foff", 0.0))
         tsamp = float(a.get("tsamp", 1.0))
@@ -81,18 +148,13 @@ def replay(args):
         if isinstance(src, bytes):
             src = src.decode("utf-8", errors="replace")
         tstart = a.get("tstart", "N/A")
-        hz = (fch1 + peaks * foff) * 1e6
-        seconds = np.arange(len(peaks), dtype=np.float64) * tsamp
-        if len(peaks) >= 2:
-            slope, intercept = np.polyfit(seconds, hz, 1)
-            residual = float(np.max(np.abs(hz - intercept - slope * seconds)))
-        else:
-            slope, residual = 0.0, 0.0
+
+        peaks, hz, slope, residual, mode = _track_drifting_signal(power, fch1, foff, tsamp)
 
         note = (
             "Known Voyager 1 calibration fixture (SHA-256 verified). No independent confirmation."
             if actual_sha == VOYAGER_SHA256
-            else f"Local HDF5 filterbank analysis | SHA-256 {actual_sha[:16]}..."
+            else f"Local HDF5 filterbank analysis ({mode}) | SHA-256 {actual_sha[:16]}..."
         )
         return (
             f"Filterbank {src} | MJD {tstart} | {power.shape} | {mask_center} center bins masked\n"

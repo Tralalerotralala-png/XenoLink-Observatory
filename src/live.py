@@ -34,7 +34,7 @@ def parse_utc(text):
     return stamp
 
 
-def fetch(name):
+def fetch(name, folder):
     if name == "SDO":
         with urlopen(
             "https://sdo.gsfc.nasa.gov/assets/img/latest/latest_512_0171.jpg",
@@ -141,17 +141,30 @@ def fetch(name):
     return stamp, (row["satellite"], stamp), row
 
 
-if __name__ == "__main__":
-    minutes = int(sys.argv[1]) if len(sys.argv) == 2 else 3
-    if len(sys.argv) > 2 or not 1 <= minutes <= 1440:
+def main(argv=None):
+    args = sys.argv[1:] if argv is None else list(argv)
+    if len(args) > 1:
         sys.exit("Usage: xenolink live [1-1440 minutes]")
+    try:
+        minutes = int(args[0]) if len(args) == 1 else 3
+    except ValueError:
+        sys.exit("Usage: xenolink live [1-1440 minutes]")
+    if not 1 <= minutes <= 1440:
+        sys.exit("Usage: xenolink live [1-1440 minutes]")
+
     folder = (
         pathlib.Path.home() / "Documents" / "XenoLink" / now().strftime("%Y%m%dT%H%M%S%fZ")
     )
     folder.mkdir(parents=True)
     print(f"Monitoring for {minutes} min | PID {os.getpid()} | {folder}", flush=True)
-    print("Feeds: GOES primary/secondary, SDO AIA 171, NOAA Kp, GOES Protons (>=10 MeV), RTSW IMF.", flush=True)
-    print("Polling every minute. Keep this terminal open. Ctrl+C stops early.", flush=True)
+    print(
+        "Feeds: GOES primary/secondary, SDO AIA 171, NOAA Kp, GOES Protons (>=10 MeV), RTSW IMF.",
+        flush=True,
+    )
+    print(
+        "Polling every minute. Keep this terminal open. Ctrl+C stops early.",
+        flush=True,
+    )
     (folder / "session.json").write_text(
         json.dumps({"minutes": minutes, "pid": os.getpid()}), encoding="utf8"
     )
@@ -168,7 +181,7 @@ if __name__ == "__main__":
             if (folder / "stop.request").exists():
                 print("Stopped by request.", flush=True)
                 break
-            jobs = {name: pool.submit(fetch, name) for name in ALL_FEEDS}
+            jobs = {name: pool.submit(fetch, name, folder) for name in ALL_FEEDS}
             for name, job in jobs.items():
                 record = {"feed": name, "poll": tick}
                 try:
@@ -200,3 +213,7 @@ if __name__ == "__main__":
         else:
             (folder / "complete").touch()
     print("Monitoring complete", flush=True)
+
+
+if __name__ == "__main__":
+    main()
