@@ -1,4 +1,6 @@
 use std::env;
+use std::path::Path;
+use std::time::Duration;
 use xenolink::aegis_sandbox::{AegisVm, DarkForestGate, SandboxPolicy};
 use xenolink::conjectures::{
     aggressive_spectral_subtraction, classical_taylor_tree_efficiency, compute_chsh_witness,
@@ -6,6 +8,9 @@ use xenolink::conjectures::{
     unitary_phase_preserving_denoise, BetaVaeManifold, EntangledWitnessLitmus,
     FieldObservationInput, HighResSource, ObserverBiometrics, QuarantineVault, QuarantinedPayload,
     ReverseArchiveIndex, ShamBlindedSession, SkyTelemetryFrame, WidePsfCandidate,
+};
+use xenolink::hardware::{
+    self, RtlTcpRadioDriver, TcpOpticalTransceiver,
 };
 use xenolink::medium_hal::{
     EntropySourceMode, HydrogenLineRadioDriver, QuantumEntropyBus, TransportChannel,
@@ -64,12 +69,12 @@ fn main() {
         "seti-scan" => run_seti_scan(&args[2..]),
         "field-watch" => run_field_watch(&args[2..]),
         "entropy-epoch" => run_entropy_epoch(&args[2..]),
-        "sandbox-test" => run_sandbox_test(),
-        "null-manifold" => run_null_manifold(),
-        "entangled-litmus" => run_entangled_litmus(),
-        "unitary-veto" => run_unitary_veto(),
-        "quarantine-test" => run_quarantine_test(),
-        "neuro-loop" => run_neuro_loop(),
+        "sandbox-test" => run_sandbox_test(&args[2..]),
+        "null-manifold" => run_null_manifold(&args[2..]),
+        "entangled-litmus" => run_entangled_litmus(&args[2..]),
+        "unitary-veto" => run_unitary_veto(&args[2..]),
+        "quarantine-test" => run_quarantine_test(&args[2..]),
+        "neuro-loop" => run_neuro_loop(&args[2..]),
         "demo" => {
             println!("=== XenoLink v0.4 | Simulated demonstrations ===\n");
             run_seti_scan(&["--target".into(), "PROXCEN".into(), "--inject-test".into()]);
@@ -78,17 +83,17 @@ fn main() {
             sep();
             run_entropy_epoch(&["--trials".into(), "40".into(), "--mode".into(), "sim".into()]);
             sep();
-            run_sandbox_test();
+            run_sandbox_test(&[]);
             sep();
-            run_null_manifold();
+            run_null_manifold(&[]);
             sep();
-            run_entangled_litmus();
+            run_entangled_litmus(&[]);
             sep();
-            run_unitary_veto();
+            run_unitary_veto(&[]);
             sep();
-            run_quarantine_test();
+            run_quarantine_test(&[]);
             sep();
-            run_neuro_loop();
+            run_neuro_loop(&[]);
         }
         other => {
             eprintln!("Unknown subcommand '{}'.\n", other);
@@ -110,14 +115,15 @@ fn print_usage() {
     println!("  xenolink voyager [archive.h5] (public Voyager 1 recording, requires uv)");
     println!("  xenolink demo");
     println!("  xenolink seti-scan [--target NAME] [--snr F64] [--inject-test]");
-    println!("  xenolink field-watch [--adsb-match] [--co-ppm F64]");
-    println!("  xenolink entropy-epoch [--trials N] [--mode sim|jitter]");
-    println!("  xenolink sandbox-test");
-    println!("  xenolink null-manifold      # Conjecture 1: Cross-domain β-VAE Null Manifold");
-    println!("  xenolink entangled-litmus   # Conjecture 2: XOR Zener vs. Bell-CHSH DI-QRNG fork");
-    println!("  xenolink unitary-veto       # Conjecture 3: Unitary denoising + WISE/VLASS PSF veto");
-    println!("  xenolink quarantine-test    # Conjecture 4: Zero-Semantics Structural Quarantine");
-    println!("  xenolink neuro-loop         # Conjecture 5: Sham-Blinded Neuro-Telemetry loop");
+    println!("           [--rtl-tcp HOST:PORT --freq-mhz F64 --sample-rate-hz U32] [--iq-file PATH] [--hits-csv PATH]");
+    println!("  xenolink field-watch [--adsb-match] [--co-ppm F64] [--telemetry-csv PATH] [--adsb-addr HOST:PORT]");
+    println!("  xenolink entropy-epoch [--trials N] [--mode os|device|jitter|sim] [--device PATH]");
+    println!("  xenolink sandbox-test [--bits 0101...] [--bits-file PATH] [--optical-tcp HOST:PORT]");
+    println!("  xenolink null-manifold [--bg-csv PATH] [--candidate-csv PATH]");
+    println!("  xenolink entangled-litmus [--trials-csv PATH]");
+    println!("  xenolink unitary-veto [--signal-csv PATH] [--catalog-csv PATH]");
+    println!("  xenolink quarantine-test [--payload-file PATH]");
+    println!("  xenolink neuro-loop [--obs-csv PATH]");
 }
 
 fn get_flag_value(args: &[String], flag: &str) -> Option<String> {
@@ -130,12 +136,108 @@ fn has_flag(args: &[String], flag: &str) -> bool {
     args.iter().any(|a| a == flag)
 }
 
+fn fail_exit(msg: String) -> ! {
+    eprintln!("Error: {msg}");
+    std::process::exit(1);
+}
+
 fn run_seti_scan(args: &[String]) {
     let target = get_flag_value(args, "--target").unwrap_or_else(|| "PROXCEN".into());
     let min_snr: f64 = get_flag_value(args, "--snr")
         .and_then(|v| v.parse().ok())
         .unwrap_or(8.0);
     let inject_test = has_flag(args, "--inject-test");
+    let freq_mhz: f64 = get_flag_value(args, "--freq-mhz")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1420.405751);
+    let sample_rate_hz: u32 = get_flag_value(args, "--sample-rate-hz")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2_048_000);
+
+    if let Some(addr) = get_flag_value(args, "--rtl-tcp") {
+        println!(
+            "[SETI-SCAN LIVE RTL-TCP] Target: {} | Addr: {} | {:.6} MHz | {} S/s | Min SNR: {:.1}",
+            target, addr, freq_mhz, sample_rate_hz, min_snr
+        );
+        let mut sdr = RtlTcpRadioDriver::connect(&addr, Duration::from_secs(5))
+            .unwrap_or_else(|e| fail_exit(e));
+        println!(
+            "  Connected RTL0 tuner_type={} gain_count={}",
+            sdr.header.tuner_type, sdr.header.gain_count
+        );
+        sdr.set_frequency_hz((freq_mhz * 1e6).round() as u32)
+            .unwrap_or_else(|e| fail_exit(e));
+        sdr.set_sample_rate_hz(sample_rate_hz)
+            .unwrap_or_else(|e| fail_exit(e));
+        let iq = sdr.capture_iq_samples(1024).unwrap_or_else(|e| fail_exit(e));
+        let (hits, stamp) =
+            hardware::extract_narrowband_hits(&iq, freq_mhz, f64::from(sample_rate_hz), min_snr);
+        println!(
+            "  Captured {} IQ samples (bin BW={:.1} Hz) -> {} peak(s) >= {:.1}x median",
+            stamp.sample_count,
+            stamp.channel_bw_hz,
+            hits.len(),
+            min_snr
+        );
+        for hit in hits.iter().take(10) {
+            let v = Blc1VerificationFilter::verify(hit, &hits, min_snr);
+            println!(
+                "  {} {:.6} MHz | SNR={:.2} | drift={:+.3} Hz/s -> {:?}",
+                hit.id, hit.freq_mhz, hit.snr, hit.drift_hz_per_s, v
+            );
+        }
+        return;
+    }
+
+    if let Some(iq_path) = get_flag_value(args, "--iq-file") {
+        println!(
+            "[SETI-SCAN LIVE IQ FILE] Target: {} | File: {} | {:.6} MHz | Min SNR: {:.1}",
+            target, iq_path, freq_mhz, min_snr
+        );
+        let (hits, stamp) = hardware::parse_iq_cu8_file(
+            Path::new(&iq_path),
+            freq_mhz,
+            f64::from(sample_rate_hz),
+            min_snr,
+        )
+        .unwrap_or_else(|e| fail_exit(e));
+        println!(
+            "  Loaded {} IQ samples (bin BW={:.1} Hz) -> {} peak(s)",
+            stamp.sample_count,
+            stamp.channel_bw_hz,
+            hits.len()
+        );
+        for hit in hits.iter().take(10) {
+            let v = Blc1VerificationFilter::verify(hit, &hits, min_snr);
+            println!(
+                "  {} {:.6} MHz | SNR={:.2} | drift={:+.3} Hz/s -> {:?}",
+                hit.id, hit.freq_mhz, hit.snr, hit.drift_hz_per_s, v
+            );
+        }
+        return;
+    }
+
+    if let Some(csv_path) = get_flag_value(args, "--hits-csv") {
+        println!(
+            "[SETI-SCAN LIVE HITS CSV] Target: {} | File: {} | Min SNR: {:.1}",
+            target, csv_path, min_snr
+        );
+        let hits = hardware::parse_narrowband_hits_csv(Path::new(&csv_path))
+            .unwrap_or_else(|e| fail_exit(e));
+        let rfi_catalog: Vec<NarrowbandHit> = hits
+            .iter()
+            .filter(|h| h.seen_in_off_source)
+            .cloned()
+            .collect();
+        for hit in &hits {
+            let v = Blc1VerificationFilter::verify(hit, &rfi_catalog, min_snr);
+            println!(
+                "  {} {:.6} MHz | SNR={:.2} | drift={:+.3} Hz/s -> {:?}",
+                hit.id, hit.freq_mhz, hit.snr, hit.drift_hz_per_s, v
+            );
+        }
+        return;
+    }
 
     println!("[SETI-SCAN SIMULATION] Target: {} | Min SNR: {:.1}", target, min_snr);
 
@@ -221,13 +323,53 @@ fn run_seti_scan(args: &[String]) {
 }
 
 fn run_field_watch(args: &[String]) {
-    let adsb_match = has_flag(args, "--adsb-match");
+    let mut adsb_match = has_flag(args, "--adsb-match");
     let co_ppm: f64 = get_flag_value(args, "--co-ppm")
         .and_then(|v| v.parse().ok())
         .unwrap_or(0.0);
 
+    if let Some(addr) = get_flag_value(args, "--adsb-addr") {
+        let aircraft_count = hardware::fetch_dump1090_adsb(&addr).unwrap_or_else(|e| fail_exit(e));
+        println!(
+            "[FIELD-WATCH LIVE ADS-B] dump1090 {} reported {} active aircraft",
+            addr, aircraft_count
+        );
+        if aircraft_count > 0 {
+            adsb_match = true;
+        }
+    }
+
+    if let Some(csv_path) = get_flag_value(args, "--telemetry-csv") {
+        let (rays, triggers, mut env) =
+            hardware::parse_field_telemetry_csv(Path::new(&csv_path)).unwrap_or_else(|e| fail_exit(e));
+        if adsb_match {
+            env.ads_b_transponder_match = true;
+        }
+        println!(
+            "[FIELD-WATCH LIVE TELEMETRY] {} | rays={} | triggers={} | ADS-B match={} | CO={:.1} ppm",
+            csv_path,
+            rays.len(),
+            triggers.len(),
+            env.ads_b_transponder_match,
+            env.carbon_monoxide_ppm
+        );
+        if let Some(pos) = triangulate_3d(&rays) {
+            println!(
+                "  3D ENU fix: E={:.1} m, N={:.1} m, Alt={:.1} m",
+                pos[0], pos[1], pos[2]
+            );
+        }
+        let (tier, sigma, flags) =
+            MultiSensorFusionEngine::evaluate_coincidence(&triggers, 1_000, &env);
+        println!(
+            "  MultiSensorFusion: {:?} ({:.2}σ) | Flags: {:?}",
+            tier, sigma, flags
+        );
+        return;
+    }
+
     println!(
-        "[FIELD-WATCH] ADS-B match: {} | CO: {:.1} ppm",
+        "[FIELD-WATCH SIMULATION] ADS-B match: {} | CO: {:.1} ppm",
         adsb_match, co_ppm
     );
 
@@ -300,15 +442,31 @@ fn run_entropy_epoch(args: &[String]) {
         .unwrap_or(40)
         .max(10);
     let mode_str = get_flag_value(args, "--mode").unwrap_or_else(|| "sim".into());
+    let device_arg = get_flag_value(args, "--device");
 
-    let (mut active_bus, mut control_bus) = match mode_str.as_str() {
+    let (mut active_bus, mut control_bus, label) = match mode_str.as_str() {
+        "os" => (
+            QuantumEntropyBus::new(EntropySourceMode::OsCsprng),
+            QuantumEntropyBus::new(EntropySourceMode::OsCsprng),
+            "LIVE OS CSPRNG",
+        ),
+        "device" => {
+            let dev = device_arg.unwrap_or_else(|| fail_exit("--mode device requires --device <PATH>".into()));
+            (
+                QuantumEntropyBus::from_device_file(&dev),
+                QuantumEntropyBus::new(EntropySourceMode::OsCsprng),
+                "LIVE DEVICE ENTROPY",
+            )
+        }
         "jitter" => (
             QuantumEntropyBus::new(EntropySourceMode::HardwareTimingJitter),
             QuantumEntropyBus::new(EntropySourceMode::HardwareTimingJitter),
+            "HARDWARE TIMING JITTER",
         ),
         _ => (
             QuantumEntropyBus::new(EntropySourceMode::Simulated { seed: 777 }),
             QuantumEntropyBus::new(EntropySourceMode::Simulated { seed: 999 }),
+            "SIMULATION",
         ),
     };
 
@@ -323,8 +481,8 @@ fn run_entropy_epoch(args: &[String]) {
 
     let report = epoch.finalize().unwrap();
     println!(
-        "[ENTROPY-EPOCH] {} (mode={}, T={}x200b XOR-balanced)",
-        report.epoch_id, mode_str, report.completed_trials
+        "[ENTROPY-EPOCH {}] {} (mode={}, T={}x200b XOR-balanced)",
+        label, report.epoch_id, mode_str, report.completed_trials
     );
     println!(
         "  Active Z: {:+.3} | rho: {:+.4} | Corr Z: {:+.3} | Control Z: {:+.3} | >=5σ: {}",
@@ -336,8 +494,68 @@ fn run_entropy_epoch(args: &[String]) {
     );
 }
 
-fn run_sandbox_test() {
-    println!("[SANDBOX-TEST] RosettaCompiler + DarkForestGate + AegisVm");
+fn run_sandbox_test(args: &[String]) {
+    let custom_bits: Option<Vec<bool>> = if let Some(bstr) = get_flag_value(args, "--bits") {
+        Some(
+            bstr.chars()
+                .filter_map(|c| match c {
+                    '0' => Some(false),
+                    '1' => Some(true),
+                    _ => None,
+                })
+                .collect(),
+        )
+    } else if let Some(bfile) = get_flag_value(args, "--bits-file") {
+        let raw = std::fs::read(&bfile).unwrap_or_else(|e| fail_exit(format!("read '{bfile}': {e}")));
+        Some(RosettaCompiler::bytes_to_bits(&raw))
+    } else {
+        None
+    };
+
+    if let Some(addr) = get_flag_value(args, "--optical-tcp") {
+        println!("[SANDBOX-TEST LIVE OPTICAL TCP] {}", addr);
+        let bits = custom_bits.unwrap_or_else(|| {
+            let glyph = ["..#..", ".###.", "#.#.#", "#####", "..#..", ".#.#.", "#...#"];
+            let ski_prog = SkiTerm::app(
+                SkiTerm::app(SkiTerm::app(SkiTerm::S, SkiTerm::K), SkiTerm::K),
+                SkiTerm::I,
+            );
+            RosettaCompiler::pack(&glyph, Some(ski_prog), Some(BitgHeader::default()))
+                .unwrap()
+                .serialize_bits()
+        });
+        let secret = 0x0A11_E4C0_47AC_7001 & ((1u64 << 60) - 1);
+        let (gate, shares) = DarkForestGate::provision(secret, 3, 5, 2026).unwrap();
+        let mut optical = TcpOpticalTransceiver::connect(&addr, Duration::from_secs(5))
+            .unwrap_or_else(|e| fail_exit(e));
+        let receipt = gate
+            .authorize_and_transmit(&[shares[0], shares[2], shares[4]], None, &mut optical, &bits)
+            .unwrap_or_else(|e| fail_exit(e.to_string()));
+        println!(
+            "  Transmitted {} bits ({} bytes) over {}",
+            receipt.bits_sent, receipt.bytes_emitted, receipt.carrier_description
+        );
+        return;
+    }
+
+    if let Some(bits) = custom_bits {
+        println!("[SANDBOX-TEST LIVE PAYLOAD] {} bits", bits.len());
+        let vm = AegisVm::new(SandboxPolicy {
+            max_steps: 500,
+            max_ast_nodes: 512,
+            max_decode_depth: 32,
+        });
+        match vm.execute_bits(&bits) {
+            Ok(rep) => println!(
+                "  SKI result -> {} ({} steps, peak {} nodes)",
+                rep.result, rep.steps_taken, rep.peak_nodes
+            ),
+            Err(e) => println!("  Payload rejected/halted -> {e}"),
+        }
+        return;
+    }
+
+    println!("[SANDBOX-TEST SIMULATION] RosettaCompiler + DarkForestGate + AegisVm");
 
     let glyph = ["..#..", ".###.", "#.#.#", "#####", "..#..", ".#.#.", "#...#"];
     let ski_prog = SkiTerm::app(
@@ -388,8 +606,38 @@ fn run_sandbox_test() {
     println!("  SETV probe {} stage: {:?}", probe.probe_id, probe.stage);
 }
 
-fn run_null_manifold() {
-    println!("[CONJECTURE 1: UNIVERSAL NULL MANIFOLD (Cross-Domain β-VAE)]");
+fn run_null_manifold(args: &[String]) {
+    if let (Some(bg_path), Some(cand_path)) = (
+        get_flag_value(args, "--bg-csv"),
+        get_flag_value(args, "--candidate-csv"),
+    ) {
+        println!(
+            "[CONJECTURE 1 LIVE: UNIVERSAL NULL MANIFOLD] bg={} | cand={}",
+            bg_path, cand_path
+        );
+        let bg_patches = hardware::parse_matrix_csv(Path::new(&bg_path)).unwrap_or_else(|e| fail_exit(e));
+        let cands = hardware::parse_matrix_csv(Path::new(&cand_path)).unwrap_or_else(|e| fail_exit(e));
+        if bg_patches.is_empty() || cands.is_empty() {
+            fail_exit("background and candidate CSVs must be non-empty".into());
+        }
+        let dim = bg_patches[0].len();
+        let latent = (dim / 4).max(2).min(dim);
+        let mut vae = BetaVaeManifold::new(dim, latent, 1.5, 42);
+        vae.train_on_background(&bg_patches, 30, 0.08, 101);
+        println!("  Calibrated null threshold: {:.4}", vae.calibrated_threshold);
+        for (i, row) in cands.iter().enumerate() {
+            let s = vae.score_patch(row);
+            println!(
+                "  Candidate #{}: loss={:.4} | off_manifold_anomaly={}",
+                i + 1,
+                s.beta_loss,
+                s.is_off_manifold_anomaly
+            );
+        }
+        return;
+    }
+
+    println!("[CONJECTURE 1 SIMULATION: UNIVERSAL NULL MANIFOLD (Cross-Domain β-VAE)]");
     let mut rng = SplitMix64::new(2026);
     let bg_patches: Vec<Vec<f64>> = (0..80)
         .map(|_| (0..16).map(|_| 0.45 + 0.08 * rng.next_f64()).collect())
@@ -433,8 +681,23 @@ fn run_null_manifold() {
     }
 }
 
-fn run_entangled_litmus() {
-    println!("[CONJECTURE 2: ENTANGLED-WITNESS qRNG LITMUS TEST (PAP vs. DAT)]");
+fn run_entangled_litmus(args: &[String]) {
+    if let Some(csv_path) = get_flag_value(args, "--trials-csv") {
+        let trials = hardware::parse_bell_trials_csv(Path::new(&csv_path)).unwrap_or_else(|e| fail_exit(e));
+        let report = compute_chsh_witness(&trials);
+        println!(
+            "[CONJECTURE 2 LIVE: BELL-CHSH WITNESS] {} (n={})",
+            csv_path,
+            trials.len()
+        );
+        println!(
+            "  S={:.4} | bell_violated={} | DI min-entropy >= {:.4} bits/bit",
+            report.s_witness, report.bell_violated, report.min_entropy_bound_per_bit
+        );
+        return;
+    }
+
+    println!("[CONJECTURE 2 SIMULATION: ENTANGLED-WITNESS qRNG LITMUS TEST (PAP vs. DAT)]");
     let base_chsh = compute_chsh_witness(&simulate_bell_trials(4000, 0.98, 10));
     let active_chsh = compute_chsh_witness(&simulate_bell_trials(4000, 0.98, 11));
 
@@ -462,8 +725,47 @@ fn run_entangled_litmus() {
     );
 }
 
-fn run_unitary_veto() {
-    println!("[CONJECTURE 3: RESOLUTION-INDUCED TARGET MIMICRY (Unitary + Orthogonal Veto)]");
+fn run_unitary_veto(args: &[String]) {
+    if get_flag_value(args, "--signal-csv").is_some()
+        || get_flag_value(args, "--catalog-csv").is_some()
+    {
+        println!("[CONJECTURE 3 LIVE: UNITARY DENOISE + ORTHOGONAL VETO]");
+        if let Some(sig_path) = get_flag_value(args, "--signal-csv") {
+            let frames = hardware::parse_matrix_csv(Path::new(&sig_path)).unwrap_or_else(|e| fail_exit(e));
+            if let Some(first) = frames.first() {
+                let noise_psd = vec![0.25; first.len()];
+                let agg = aggressive_spectral_subtraction(&frames, &noise_psd, 3.5, 0.01);
+                let uni = unitary_phase_preserving_denoise(&frames, &noise_psd, 1.2);
+                println!(
+                    "  {} ({} frames) -> Aggressive MNI={:.3} | Unitary MNI={:.3}",
+                    sig_path,
+                    frames.len(),
+                    musical_noise_index(&agg),
+                    musical_noise_index(&uni)
+                );
+            }
+        }
+        if let Some(cat_path) = get_flag_value(args, "--catalog-csv") {
+            let catalog =
+                hardware::parse_highres_catalog_csv(Path::new(&cat_path)).unwrap_or_else(|e| fail_exit(e));
+            let wise = WidePsfCandidate {
+                id: "CANDIDATE-01".into(),
+                ra_arcsec: catalog.first().map(|s| s.ra_arcsec).unwrap_or(0.0),
+                dec_arcsec: catalog.first().map(|s| s.dec_arcsec).unwrap_or(0.0),
+                psf_radius_arcsec: 6.5,
+                ir_excess_sigma: 6.1,
+            };
+            println!(
+                "  Catalog {} ({} sources) -> {:?}",
+                cat_path,
+                catalog.len(),
+                orthogonal_resolution_veto(&wise, &catalog)
+            );
+        }
+        return;
+    }
+
+    println!("[CONJECTURE 3 SIMULATION: RESOLUTION-INDUCED TARGET MIMICRY (Unitary + Orthogonal Veto)]");
     let mut rng = SplitMix64::new(314);
     let frames: Vec<Vec<f64>> = (0..12)
         .map(|_| (0..32).map(|_| rng.next_normal() * 0.5).collect())
@@ -498,8 +800,32 @@ fn run_unitary_veto() {
     );
 }
 
-fn run_quarantine_test() {
-    println!("[CONJECTURE 4: ZERO-SEMANTICS STRUCTURAL QUARANTINE]");
+fn run_quarantine_test(args: &[String]) {
+    if let Some(path) = get_flag_value(args, "--payload-file") {
+        let bytes = std::fs::read(&path).unwrap_or_else(|e| fail_exit(format!("read '{path}': {e}")));
+        let payload = QuarantinedPayload::seal(
+            path.clone(),
+            RosettaCompiler::bytes_to_bits(&bytes),
+            true,
+        );
+        let rep = QuarantineVault::inspect_structure(&payload);
+        println!(
+            "[CONJECTURE 4 LIVE: ZERO-SEMANTICS QUARANTINE] {} ({} bytes)",
+            path,
+            bytes.len()
+        );
+        println!(
+            "  H={:.3}, LZ77={:.3}, Zipf={:.2}, ABABAB={} => pass={}",
+            rep.shannon_entropy,
+            rep.lz77_ratio,
+            rep.zipf_slope,
+            rep.ababab_localized,
+            rep.passes_structural_screen
+        );
+        return;
+    }
+
+    println!("[CONJECTURE 4 SIMULATION: ZERO-SEMANTICS STRUCTURAL QUARANTINE]");
     let phrase = b"PRIME-2-3-5-7-11::ROSETTA-SEMANTIC-PAYLOAD::";
     let bytes: Vec<u8> = phrase.iter().copied().cycle().take(256).collect();
     let payload = QuarantinedPayload::seal(
@@ -543,8 +869,36 @@ fn run_quarantine_test() {
     );
 }
 
-fn run_neuro_loop() {
-    println!("[CONJECTURE 5: CLOSED-LOOP SHAM-BLINDED NEURO-TELEMETRY]");
+fn run_neuro_loop(args: &[String]) {
+    if let Some(csv_path) = get_flag_value(args, "--obs-csv") {
+        let obs = hardware::parse_neuro_observations_csv(Path::new(&csv_path))
+            .unwrap_or_else(|e| fail_exit(e));
+        let usable = obs.len() - (obs.len() % 2);
+        let mut session = ShamBlindedSession::register("HICE-LIVE", usable, 909)
+            .unwrap_or_else(|e| fail_exit(format!("{e:?}")));
+        for row in obs.into_iter().take(usable) {
+            session
+                .record_observation(row)
+                .unwrap_or_else(|e| fail_exit(format!("{e:?}")));
+        }
+        let report = session
+            .unblind_and_evaluate()
+            .unwrap_or_else(|e| fail_exit(format!("{e:?}")));
+        println!(
+            "[CONJECTURE 5 LIVE: SHAM-BLINDED NEURO-TELEMETRY] {} (n={})",
+            csv_path, report.total_trials
+        );
+        println!(
+            "  Active phys hits: {} | Sham phys hits: {} | Subj w/ sham or flare: {} => {:?}",
+            report.active_physical_hits,
+            report.sham_physical_hits,
+            report.subjective_reports_during_sham_or_flare,
+            report.verdict
+        );
+        return;
+    }
+
+    println!("[CONJECTURE 5 SIMULATION: CLOSED-LOOP SHAM-BLINDED NEURO-TELEMETRY]");
     let mut session = ShamBlindedSession::register("HICE-SHAM-2026", 8, 909).unwrap();
     println!(
         "  Pre-registered dummy-load schedule commitment: 0x{:016X}",

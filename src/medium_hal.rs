@@ -1,10 +1,12 @@
 //! Layer 1 Hardware Abstraction Layer (`MediumHAL`).
 
+use crate::hardware;
 use crate::rosetta_compiler::RosettaCompiler;
 use crate::SplitMix64;
 use std::collections::VecDeque;
 use std::error::Error;
 use std::fmt;
+use std::path::PathBuf;
 use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,6 +27,7 @@ pub struct TransmissionReceipt {
 pub enum HalError {
     EmptyTransmission,
     ReceiveOnlyChannel(&'static str),
+    Io(String),
 }
 
 impl fmt::Display for HalError {
@@ -34,6 +37,7 @@ impl fmt::Display for HalError {
             Self::ReceiveOnlyChannel(name) => {
                 write!(f, "channel '{}' is passive/receive-only", name)
             }
+            Self::Io(msg) => write!(f, "hardware I/O error: {msg}"),
         }
     }
 }
@@ -176,12 +180,14 @@ impl TransportChannel for OpticalLaserDriver {
 
 #[derive(Debug, Clone, Copy)]
 pub enum EntropySourceMode {
+    OsCsprng,
     HardwareTimingJitter,
     Simulated { seed: u64 },
 }
 
 pub struct QuantumEntropyBus {
     mode: EntropySourceMode,
+    device_path: Option<PathBuf>,
     rng: SplitMix64,
     injected_anomaly: VecDeque<u8>,
 }
@@ -190,11 +196,23 @@ impl QuantumEntropyBus {
     pub fn new(mode: EntropySourceMode) -> Self {
         let seed = match mode {
             EntropySourceMode::Simulated { seed } => seed,
-            EntropySourceMode::HardwareTimingJitter => 0x517C_C1B7_2722_0A95,
+            EntropySourceMode::HardwareTimingJitter | EntropySourceMode::OsCsprng => {
+                0x517C_C1B7_2722_0A95
+            }
         };
         Self {
             mode,
+            device_path: None,
             rng: SplitMix64::new(seed),
+            injected_anomaly: VecDeque::new(),
+        }
+    }
+
+    pub fn from_device_file(path: impl Into<PathBuf>) -> Self {
+        Self {
+            mode: EntropySourceMode::OsCsprng,
+            device_path: Some(path.into()),
+            rng: SplitMix64::new(0x517C_C1B7_2722_0A95),
             injected_anomaly: VecDeque::new(),
         }
     }
@@ -242,14 +260,36 @@ impl TransportChannel for QuantumEntropyBus {
 
     fn receive(&mut self, sample_bytes: usize) -> Result<Vec<u8>, HalError> {
         let mut out = Vec::with_capacity(sample_bytes);
-        for _ in 0..sample_bytes {
+        let mut remaining = sample_bytes;
+        while remaining > 0 {
             if let Some(b) = self.injected_anomaly.pop_front() {
                 out.push(b);
+                remaining -= 1;
+            } else {
+                break;
+            }
+        }
+        if remaining > 0 {
+            if let Some(path) = &self.device_path {
+                let mut buf = vec![0u8; remaining];
+                hardware::read_device_entropy(path, &mut buf).map_err(HalError::Io)?;
+                out.extend_from_slice(&buf);
             } else {
                 match self.mode {
-                    EntropySourceMode::HardwareTimingJitter => out.push(self.sample_jitter_byte()),
+                    EntropySourceMode::OsCsprng => {
+                        let mut buf = vec![0u8; remaining];
+                        hardware::read_os_entropy(&mut buf).map_err(HalError::Io)?;
+                        out.extend_from_slice(&buf);
+                    }
+                    EntropySourceMode::HardwareTimingJitter => {
+                        for _ in 0..remaining {
+                            out.push(self.sample_jitter_byte());
+                        }
+                    }
                     EntropySourceMode::Simulated { .. } => {
-                        out.push((self.rng.next_u64() & 0xFF) as u8);
+                        for _ in 0..remaining {
+                            out.push((self.rng.next_u64() & 0xFF) as u8);
+                        }
                     }
                 }
             }

@@ -1,5 +1,6 @@
 pub mod aegis_sandbox;
 pub mod conjectures;
+pub mod hardware;
 pub mod medium_hal;
 pub mod protocol_v2;
 pub mod rosetta_compiler;
