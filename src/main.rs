@@ -62,6 +62,7 @@ fn main() {
             let mut child = match python_command()
                 .args(["-P", "-X", "utf8", "-"])
                 .arg(exe_path)
+                .args(&args[2..])
                 .stdin(std::process::Stdio::piped())
                 .spawn()
             {
@@ -206,7 +207,7 @@ fn sep() {
 fn print_usage() {
     println!("XenoLink v{} CLI", env!("CARGO_PKG_VERSION"));
     println!("Usage:");
-    println!("  xenolink gui (desktop observatory)");
+    println!("  xenolink gui [--view globe|sun] [--solar-minutes N] [--start-solar]");
     println!("  xenolink live [minutes] (6 NOAA/NASA feeds: GOES X-rays, SDO 171A, Kp, protons, RTSW mag; default 3)");
     println!("  xenolink voyager [file.h5] [--verify-voyager] [--verify-sha256 HEX] [--mask-center N]");
     println!("  xenolink demo (run all 9 offline verification benchmarks)");

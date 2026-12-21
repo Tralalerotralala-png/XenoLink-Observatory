@@ -269,7 +269,7 @@ TOOL_LINKS = {
 }
 
 TOOL_HELP = {
-    "geoscape": "Status globe & live telemetry overview.\n\nShows active NOAA/NASA space-weather endpoints (SWPC, SDO), recent run status, and passive observatory reference pins.",
+    "geoscape": "Status globe & live telemetry overview.\n\nShows active NOAA/NASA space-weather endpoints (SWPC, SDO), recent run status, passive observatory reference pins, and lets you toggle straight to the live NASA SDO Sun view.",
     "live": "Live 6-feed NOAA/NASA poller.\n\nLogs GOES X-rays, SDO 171 A imagery, Kp index, proton flux, and DSCOVR magnetometer data to local JSONL with SHA-256 deduplication.",
     "voyager": "HDF5 filterbank & calibration analyzer.\n\nDecodes any Blimpy/TurboSETI .h5 waterfall file to measure narrowband Doppler drift, or downloads the SHA-256 verified Voyager 1 calibration fixture (-0.37411 Hz/s).",
     "seti-scan": "Narrowband RF candidate & RFI filter.\n\nConnects to an rtl_tcp SDR, reads raw cu8 I/Q files (with optional off-source I/Q RFI veto), or ingests hit CSVs to detect drifting peaks via radix-2 FFT and veto local interference.",
@@ -319,9 +319,16 @@ def active():
             continue
         try:
             args = p.cmdline()
-            if FROZEN and args[1:2] == ["--solar-worker"] and len(args) == 3:
-                if os.path.samefile(p.exe(), sys.executable):
-                    found.append((p, int(args[2]), p.create_time()))
+            if args[1:2] == ["--solar-worker"] and len(args) == 3:
+                # A one-file app has a bootloader and a worker. Only the worker
+                # owns a session. Reconnect by PID and start time across upgrades.
+                candidate = (p, int(args[2]), p.create_time())
+                if 1 <= candidate[1] <= 1440 and any(
+                    match(folder, [candidate]) for folder in HOME.iterdir()
+                    if re.fullmatch(r"\d{8}T\d{12}Z", folder.name)
+                    and (folder / "session.json").is_file()
+                ):
+                    found.append(candidate)
                 continue
             if args[1:2] != ["live"]:
                 continue
@@ -337,7 +344,7 @@ def active():
                             child.create_time(),
                         )
                     )
-        except (psutil.Error, ValueError, IndexError):
+        except (psutil.Error, ValueError, IndexError, OSError):
             continue
     return found
 
@@ -959,30 +966,108 @@ def _great_circle(lat1, lon1, lat2, lon2, steps=22):
     return pts
 
 
-class HelpBadge(tk.Canvas):
-    """Compact (?) circle displaying a dark hover tooltip explaining purpose & goal."""
+GLOBE_INFO_TEXT = (
+    "Geoscape is a mostly decorative status globe. Drag to rotate it or pause the spin. "
+    "The highlighted NOAA and NASA locations show feed activity. Dim observatory pins "
+    "are landmarks only. The globe does not track satellites or locate signals.\n\n"
+    "Choose a duration and select Run Sun Watch to collect six feeds once a minute. "
+    "Switch between Globe and Sun without interrupting the watch."
+)
 
-    def __init__(self, parent, text, bg=PANEL):
+SUN_INFO_TEXT = (
+    "The latest saved NASA SDO image shows the Sun in extreme ultraviolet at 171 Å. "
+    "Click it to open the original frame. A watch checks for updates once a minute. "
+    "NASA can return the same frame several times. Check its file date and the watch status."
+)
+
+
+class HelpBadge(tk.Canvas):
+    """Compact (?) or (i) circle displaying a dark hover tooltip explaining purpose & goal."""
+
+    def __init__(
+        self,
+        parent,
+        text,
+        bg=PANEL,
+        symbol="?",
+        title=None,
+        badge=None,
+        size=16,
+        wraplength=290,
+        fill_bg=None,
+    ):
         super().__init__(
             parent,
-            width=16,
-            height=16,
+            width=size,
+            height=size,
             bg=bg,
             highlightthickness=0,
             cursor="question_arrow",
         )
         self.text = text
+        self.title = title
+        self.badge = badge
+        self.symbol = symbol
+        self.wraplength = wraplength
         self.tip = None
-        self.ring = self.create_oval(1, 1, 15, 15, outline=CYAN, width=1.2)
-        self.glyph = self.create_text(8, 8, text="?", fill=CYAN, font=(MONO, 8, "bold"))
+        pad = 1.5 if size >= 20 else 1
+        self.ring = self.create_oval(
+            pad,
+            pad,
+            size - pad,
+            size - pad,
+            fill=fill_bg if fill_bg else "",
+            outline=CYAN,
+            width=1.6 if size >= 20 else 1.2,
+        )
+        self.glyph_parts = []
+        if symbol == "i":
+            cx = size / 2.0
+            dot_r = max(1.1, size * 0.068)
+            dot_y = size * 0.30
+            self.glyph_parts.append(
+                self.create_oval(
+                    cx - dot_r, dot_y - dot_r, cx + dot_r, dot_y + dot_r, fill=CYAN, outline=""
+                )
+            )
+            stem_w = max(1.8, size * 0.095)
+            self.glyph_parts.append(
+                self.create_line(cx, size * 0.44, cx, size * 0.74, fill=CYAN, width=stem_w, capstyle="round")
+            )
+            self.glyph = self.glyph_parts[0]
+        else:
+            self.glyph = self.create_text(
+                size / 2.0,
+                size / 2.0,
+                text=symbol,
+                fill=CYAN,
+                font=(MONO, max(8, size // 2), "bold"),
+            )
+            self.glyph_parts.append(self.glyph)
         self.bind("<Enter>", self._show)
         self.bind("<Leave>", self._hide)
         self.bind("<ButtonPress>", self._hide)
         self.bind("<Destroy>", self._hide)
 
+    def configure_tip(self, text, title=None, badge=None):
+        self.text = text
+        if title is not None:
+            self.title = title
+        if badge is not None:
+            self.badge = badge
+        if self.tip:
+            self._hide()
+
+    def _set_color(self, color):
+        self.itemconfigure(self.ring, outline=color)
+        for part in self.glyph_parts:
+            try:
+                self.itemconfigure(part, fill=color)
+            except tk.TclError:
+                pass
+
     def _show(self, _evt=None):
-        self.itemconfigure(self.ring, outline=GOLD)
-        self.itemconfigure(self.glyph, fill=GOLD)
+        self._set_color(GOLD)
         if self.tip or not self.text:
             return
         tw = tk.Toplevel(self)
@@ -993,23 +1078,46 @@ class HelpBadge(tk.Canvas):
             pass
         frame = tk.Frame(tw, bg=LINE_HI, padx=1, pady=1)
         frame.pack()
+        inner = tk.Frame(frame, bg="#0b1118", padx=10, pady=8)
+        inner.pack()
+        if self.title or self.badge:
+            top = tk.Frame(inner, bg="#0b1118")
+            top.pack(fill="x", pady=(0, 4))
+            if self.title:
+                tk.Label(
+                    top,
+                    text=self.title,
+                    bg="#0b1118",
+                    fg=GOLD,
+                    font=(MONO, 8, "bold"),
+                    anchor="w",
+                ).pack(side="left")
+            if self.badge:
+                b_col = MINT if "LIVE" in self.badge else (CYAN if "MAP" in self.badge or "STATUS" in self.badge else GOLD)
+                tk.Label(
+                    top,
+                    text=f"  [{self.badge}]",
+                    bg="#0b1118",
+                    fg=b_col,
+                    font=(MONO, 7, "bold"),
+                    anchor="e",
+                ).pack(side="right", padx=(8, 0))
         tk.Label(
-            frame,
+            inner,
             text=self.text,
             justify="left",
-            wraplength=290,
+            wraplength=self.wraplength,
             bg="#0b1118",
             fg=INK,
             bd=0,
-            padx=9,
-            pady=7,
             font=(FONT, 8),
-        ).pack()
+            anchor="w",
+        ).pack(anchor="w")
         tw.update_idletasks()
         tip_w, tip_h = tw.winfo_reqwidth(), tw.winfo_reqheight()
         scr_w, scr_h = self.winfo_screenwidth(), self.winfo_screenheight()
-        x = self.winfo_rootx() + 20
-        y = self.winfo_rooty() - 4
+        x = self.winfo_rootx() + self.winfo_width() + 8
+        y = self.winfo_rooty() - 2
         if x + tip_w > scr_w - 8:
             x = max(8, self.winfo_rootx() - tip_w - 6)
         if y + tip_h > scr_h - 8:
@@ -1019,8 +1127,7 @@ class HelpBadge(tk.Canvas):
 
     def _hide(self, _evt=None):
         try:
-            self.itemconfigure(self.ring, outline=CYAN)
-            self.itemconfigure(self.glyph, fill=CYAN)
+            self._set_color(CYAN)
         except tk.TclError:
             pass
         if self.tip:
@@ -1032,8 +1139,14 @@ class HelpBadge(tk.Canvas):
 
 
 class App:
-    def __init__(self, root, exe):
+    def __init__(self, root, exe, initial_view="globe", solar_minutes=420, auto_start_solar=False):
         self.root, self.exe = root, str(exe)
+        self.view_mode = initial_view if initial_view in ("globe", "sun") else "globe"
+        self.solar_duration_var = tk.StringVar(value=str(max(1, min(1440, int(solar_minutes)))))
+        self._auto_start_solar = bool(auto_start_solar)
+        self.geo_photo = None
+        self.geo_photo_key = None
+        self.geo_picture = None
         root.title("XenoLink  //  Geoscape Observatory")
         ico = brand("xenolink.ico").convert("RGBA")
         self.icons = [
@@ -1178,12 +1291,24 @@ class App:
 
         self.build_geoscape()
         self.build_live()
+        self.solar_duration_var.trace_add("write", lambda *_a: self._update_stop_button())
+        self.set_view_mode(self.view_mode)
         self.show("geoscape")
 
         self.refresh()
         self.receive()
         self.animate()
+        if self._auto_start_solar:
+            root.after(450, self._auto_start_live_watch)
         root.protocol("WM_DELETE_WINDOW", self.close)
+
+    def _auto_start_live_watch(self):
+        self.set_view_mode("sun")
+        if not active() and not self.monitor:
+            self.quick_solar(switch_to_sun=True)
+        else:
+            self._update_stop_button()
+            self.draw_geo_sun()
 
     def _prepare_anomaly_wav(self):
         try:
@@ -1248,16 +1373,26 @@ class App:
         globe_frame.pack(fill="both", expand=True)
         gbar = box(globe_frame, PANEL_ALT)
         gbar.pack(fill="x")
-        label(gbar, "ORBITAL GEOSCAPE  •  DRAG TO ROTATE", 8, CYAN, True, mono=True).pack(
-            side="left", padx=10, pady=5
-        )
-        self.rot_btn = button(gbar, "AUTO-ROTATE: ON", self.toggle_rotate)
-        self.rot_btn.config(padx=8, pady=2, font=(MONO, 8, "bold"))
+        self.view_globe_btn = button(gbar, "GLOBE", lambda: self.set_view_mode("globe"), accent=(self.view_mode == "globe"))
+        self.view_globe_btn.config(padx=9, pady=2, font=(MONO, 8, "bold"))
+        self.view_globe_btn.pack(side="left", padx=(6, 2), pady=3)
+        self.ui_tips.append(HoverTip(self.view_globe_btn, "Orbital Geoscape View", "Switch the main viewport to the 3D endpoint status globe (NOAA/NASA live feeds + reference observatory pins).", "VIEW"))
+        self.view_sun_btn = button(gbar, "SUN", lambda: self.set_view_mode("sun"), accent=(self.view_mode == "sun"))
+        self.view_sun_btn.config(padx=10, pady=2, font=(MONO, 8, "bold"))
+        self.view_sun_btn.pack(side="left", padx=(2, 8), pady=3)
+        self.ui_tips.append(HoverTip(self.view_sun_btn, "Live Solar View (SDO 171 Å)", "Switch the main viewport directly to the live NASA SDO extreme-UV Sun image and monitor solar activity right here without changing tabs.", "LIVE FEEDS"))
+        self.geo_pane_title = label(gbar, "GEOSCAPE", 8, CYAN, True, mono=True)
+        self.geo_pane_title.pack(side="left", padx=2, pady=5)
+        self.rot_btn = button(gbar, "SPIN: ON", self.toggle_rotate)
+        self.rot_btn.config(padx=7, pady=2, font=(MONO, 8, "bold"))
         self.rot_btn.pack(side="right", padx=6, pady=3)
         self.ui_tips.append(HoverTip(self.rot_btn, "Globe Rotation", "Toggles gentle automatic spinning of the 3D Geoscape globe. Drag the globe directly at any time to inspect stations.", "UI"))
+        self.sun_open_btn = button(gbar, "OPEN JPG", lambda: self.open_geo_image())
+        self.sun_open_btn.config(padx=8, pady=2, font=(MONO, 8, "bold"))
+        self.ui_tips.append(HoverTip(self.sun_open_btn, "Open Saved Solar Frame", "Opens the latest saved NASA SDO 171 Å JPEG saved on disk in your default image viewer.", "LIVE FILE"))
         self.test_alert_btn = button(
             gbar,
-            "▲ TEST ALERT",
+            "▲ ALERT",
             lambda: self.trigger_anomaly(
                 "SIMULATED ALERT",
                 "Simulated anomaly alert preview",
@@ -1267,21 +1402,64 @@ class App:
             ),
             danger=True,
         )
-        self.test_alert_btn.config(padx=8, pady=2, font=(MONO, 8, "bold"))
+        self.test_alert_btn.config(padx=7, pady=2, font=(MONO, 8, "bold"))
         self.test_alert_btn.pack(side="right", padx=(2, 4), pady=3)
         self.ui_tips.append(HoverTip(self.test_alert_btn, "Preview Alert Popup", "Shows a harmless test alert overlay and sound preview so you know what a real threshold alert looks like (click overlay or press Esc to dismiss).", "SIMULATION"))
-        self.coords_lbl = label(gbar, "18.0°N  42.0°W", 8, GOLD, mono=True)
-        self.coords_lbl.pack(side="right", padx=8)
+        self.coords_lbl = label(gbar, "18°N 42°W", 8, GOLD, mono=True)
+        self.coords_lbl.pack(side="right", padx=6)
 
-        self.globe = tk.Canvas(globe_frame, bg="#04080c", highlightthickness=0, width=420, height=340)
+        self.geo_hint = label(globe_frame, "", 9, DIM, justify="left")
+        self.geo_hint.pack(fill="x", padx=10, pady=(4, 2))
+        self.geo_hint.bind("<Configure>", lambda ev: self.geo_hint.config(wraplength=max(240, ev.width - 4)))
+        self.stage = box(globe_frame, "#04080c")
+        self.stage.pack(fill="both", expand=True)
+
+        self.globe = tk.Canvas(self.stage, bg="#04080c", highlightthickness=0, width=420, height=340)
         self.globe.pack(fill="both", expand=True)
         self.globe.bind("<ButtonPress-1>", self.on_globe_press)
         self.globe.bind("<B1-Motion>", self.on_globe_drag)
         self.globe.bind("<ButtonRelease-1>", self.on_globe_release)
 
+        self.geo_sun = tk.Canvas(self.stage, bg="#020508", highlightthickness=0, width=420, height=340)
+        self.geo_sun.bind("<Configure>", lambda _e: self.draw_geo_sun())
+        self.geo_sun.bind("<Button-1>", self.on_geo_sun_click)
+
+        # Persistent (i) information symbol floating directly on top of the Globe / Sun canvas
+        self.globe_info_badge = HelpBadge(
+            self.stage,
+            GLOBE_INFO_TEXT,
+            bg="#04080c",
+            symbol="i",
+            title="ORBITAL GEOSCAPE",
+            badge="STATUS MAP",
+            size=24,
+            wraplength=350,
+            fill_bg="#0b1824",
+        )
+        self.globe_info_badge.place(x=20, y=20)
+        self.help_badges["globe-info"] = self.globe_info_badge
+
+        # Compact Solar Watch status bar inside the viewport frame so everything works from one screen
+        solar_strip = box(globe_frame, PANEL_ALT)
+        solar_strip.pack(fill="x", before=self.stage, side="bottom")
+        self.geo_solar_status = label(
+            solar_strip,
+            "WATCH IDLE  •  CHOOSE MINUTES BELOW",
+            8,
+            DIM,
+            mono=True,
+        )
+        self.geo_solar_status.pack(side="left", padx=6, pady=3)
+        self.geo_folder_btn = button(solar_strip, "FOLDER", lambda: open_path(self.folder or HOME))
+        self.geo_folder_btn.config(padx=7, pady=1, font=(MONO, 7, "bold"))
+        self.geo_folder_btn.pack(before=self.geo_solar_status, side="right", padx=6, pady=2)
+        self.ui_tips.append(HoverTip(self.geo_folder_btn, "Open Session Folder", "Opens the current Documents/XenoLink session folder containing monitor.jsonl and saved NASA SDO solar images.", "LOCAL"))
+        self.geo_solar_progress = ttk.Progressbar(globe_frame, maximum=100)
+        self.geo_solar_progress.pack(fill="x", before=self.stage, side="bottom")
+
         # Real data-driven signal & space-weather visualizer
         viz_frame = box(left, PANEL, border=LINE)
-        viz_frame.pack(fill="x", pady=(8, 0))
+        viz_frame.pack(side="bottom", before=globe_frame, fill="x", pady=(8, 0))
         vbar = box(viz_frame, PANEL_ALT)
         vbar.pack(fill="x")
         self.viz_title = label(vbar, "TELEMETRY VISUALIZER  •  NO LIVE DATA", 8, CYAN, True, mono=True)
@@ -1313,7 +1491,7 @@ class App:
 
         console_hdr = box(right, PANEL_ALT, border=LINE)
         console_hdr.pack(fill="x")
-        label(console_hdr, "TACTICAL CONSOLE  //  LIVE TELEMETRY STREAM", 8, CYAN, True, mono=True).pack(
+        label(console_hdr, "TACTICAL CONSOLE  //  TELEMETRY", 8, CYAN, True, mono=True).pack(
             side="left", padx=10, pady=5
         )
         clr = button(console_hdr, "CLEAR", self.clear_console)
@@ -1333,20 +1511,30 @@ class App:
 
         # Bottom Command Launch Deck
         deck = box(self.geoscape, PANEL, border=LINE)
-        deck.pack(fill="x", pady=(8, 0))
+        deck.pack(side="bottom", before=body, fill="x", pady=(8, 0))
         dtop = box(deck, PANEL_ALT)
         dtop.pack(fill="x")
-        label(dtop, "OPERATIONS DECK  —  HOVER ANY BUTTON FOR WHAT IT DOES", 8, GOLD, True, mono=True).pack(
+        label(dtop, "OPERATIONS DECK  •  HOVER FOR INFO", 8, GOLD, True, mono=True).pack(
             side="left", padx=10, pady=4
         )
         self.geo_stop_btn = button(dtop, "■ STOP", self.stop_active, danger=True)
         self.geo_stop_btn.config(padx=12, pady=2, font=(MONO, 8, "bold"), state="disabled")
         self.geo_stop_btn.pack(side="right", padx=6, pady=2)
         self.ui_tips.append(HoverTip(self.geo_stop_btn, "Stop Active Run", "Stops whichever tool process or live solar monitor is currently running. Data already logged stays safely on disk.", "CONTROL"))
-        self.solar_quick_btn = button(dtop, "◉ START LIVE WATCH (60m)", self.quick_solar)
+        self.solar_quick_btn = button(dtop, "☀ RUN SUN WATCH (420m)", self.quick_solar, accent=True)
         self.solar_quick_btn.config(padx=10, pady=2, font=(MONO, 8, "bold"))
         self.solar_quick_btn.pack(side="right", padx=4, pady=2)
-        self.ui_tips.append(HoverTip(self.solar_quick_btn, "Start Live Space-Weather Watch", "Starts polling 6 live NOAA/NASA feeds once per minute for 60 minutes (GOES X-rays, SDO Sun image, Kp storm index, protons, and IMF).", "LIVE FEEDS"))
+        self.ui_tips.append(HoverTip(self.solar_quick_btn, "Run Sun Watch", "Starts polling 6 live NOAA/NASA feeds once per minute for the selected duration (420m = 7 hours) and switches the viewport straight to the live Sun image.", "LIVE FEEDS"))
+        label(dtop, "min", 8, DIM, mono=True).pack(side="right", padx=(2, 6))
+        self.geo_minutes = ttk.Combobox(
+            dtop,
+            textvariable=self.solar_duration_var,
+            values=["3", "15", "30", "60", "420", "1440"],
+            width=5,
+            font=(MONO, 8),
+        )
+        self.geo_minutes.pack(side="right", pady=2)
+        self.ui_tips.append(HoverTip(self.geo_minutes, "Solar Watch Duration (Minutes)", "Choose how long the live solar watch runs (1–1440 min). Presets: 3m quick check, 60m = 1h, 420m = 7h, 1440m = 24h.", "LIVE FEEDS"))
 
         row1 = box(deck, PANEL)
         row1.pack(fill="x", padx=8, pady=(6, 3))
@@ -1370,10 +1558,123 @@ class App:
                 tip = HoverTip(btn, ht, hb, hg)
                 self.quick_tips[action_key] = tip
 
+    def set_view_mode(self, mode):
+        mode = "sun" if mode == "sun" else "globe"
+        self.view_mode = mode
+        is_sun = mode == "sun"
+        self.geo_hint.config(text=(
+            "The latest saved NASA frame appears here. Run Sun Watch to check all six feeds every minute."
+            if is_sun else
+            "Geoscape is mostly decorative. Drag the globe to explore feed locations and observatory landmarks. Switch to Sun for NASA imagery."
+        ))
+        if is_sun:
+            self.globe.pack_forget()
+            self.geo_sun.pack(fill="both", expand=True)
+            self.view_globe_btn.config(bg=BAR, fg=INK, highlightbackground=LINE)
+            self.view_sun_btn.config(bg=GOLD, fg=BG, highlightbackground=GOLD)
+            self.geo_pane_title.config(text="SDO 171 Å", fg=GOLD)
+            self.rot_btn.pack_forget()
+            self.coords_lbl.pack_forget()
+            self.sun_open_btn.pack(side="right", padx=6, pady=3)
+            self.globe_info_badge.config(bg="#020508")
+            self.globe_info_badge.configure_tip(SUN_INFO_TEXT, title="NASA SDO SOLAR VIEW", badge="LIVE FEED")
+            self.draw_geo_sun()
+        else:
+            self.geo_sun.pack_forget()
+            self.globe.pack(fill="both", expand=True)
+            self.view_sun_btn.config(bg=BAR, fg=INK, highlightbackground=LINE)
+            self.view_globe_btn.config(bg=GOLD, fg=BG, highlightbackground=GOLD)
+            self.geo_pane_title.config(text="GEOSCAPE", fg=CYAN)
+            self.sun_open_btn.pack_forget()
+            self.rot_btn.pack(side="right", padx=6, pady=3)
+            self.coords_lbl.pack(side="right", padx=6)
+            self.globe_info_badge.config(bg="#04080c")
+            self.globe_info_badge.configure_tip(GLOBE_INFO_TEXT, title="ORBITAL GEOSCAPE", badge="STATUS MAP")
+            self.draw_globe()
+        self.globe_info_badge.place(x=20, y=20)
+        tk.Misc.lift(self.globe_info_badge)
+
+    def on_geo_sun_click(self, event):
+        if self.anomaly_box:
+            x0, y0, x1, y1 = self.anomaly_box
+            if x0 <= event.x <= x1 and y0 <= event.y <= y1:
+                self.dismiss_anomaly()
+                return
+        self.open_geo_image()
+
+    def open_geo_image(self):
+        if self.geo_picture and self.geo_picture.exists():
+            open_path(self.geo_picture)
+
+    def draw_geo_sun(self):
+        c = self.geo_sun
+        w, h = c.winfo_width(), c.winfo_height()
+        if w < 40 or h < 40:
+            return
+        c.delete("all")
+        # Subtle gold HUD corner brackets
+        br = 18
+        for bx, by, sx, sy in ((10, 10, 1, 1), (w - 10, 10, -1, 1), (10, h - 10, 1, -1), (w - 10, h - 10, -1, -1)):
+            c.create_line(bx, by, bx + sx * br, by, fill=GOLD, width=2)
+            c.create_line(bx, by, bx, by + sy * br, fill=GOLD, width=2)
+
+        row = next(
+            (r for r in reversed(self.rows) if r["feed"] == "SDO" and "sample" in r),
+            None,
+        )
+        self.geo_picture = None
+        if not row:
+            active_run = bool(self.worker or self.monitor or self.workers)
+            msg = "FETCHING LATEST NASA SDO / AIA 171 Å FRAME…" if active_run else "NO SOLAR IMAGE LOADED YET"
+            sub = (
+                "Waiting for NASA SDO • Check Solar monitor for feed errors"
+                if active_run
+                else "Click 'RUN SUN WATCH' below to start live monitoring right here"
+            )
+            c.create_oval(w / 2 - 58, h / 2 - 68, w / 2 + 58, h / 2 + 48, outline="#4a2e08", width=2, dash=(5, 4))
+            c.create_text(w / 2, h / 2 - 12, text=msg, fill=GOLD if active_run else DIM, font=(MONO, 9, "bold"))
+            c.create_text(w / 2, h / 2 + 12, text=sub, fill=DIM, font=(FONT, 8))
+            self.draw_anomaly_popup(c, w, h)
+            return
+
+        path = self.folder / (row["data"]["sha256"] + ".jpg")
+        avail = max(60, min(w - 28, h - 42, 512))
+        try:
+            if self.geo_photo_key != (path, avail):
+                with Image.open(path) as img:
+                    if img.size != (512, 512) or img.format != "JPEG":
+                        raise ValueError
+                    self.geo_photo = tk_photo(
+                        img.resize((avail, avail), Image.Resampling.LANCZOS)
+                    )
+                    self.geo_photo_key = (path, avail)
+            c.create_image(w / 2, (h - 18) / 2, image=self.geo_photo)
+            c.configure(cursor="hand2")
+            self.geo_picture = path
+            last_sdo = next((r for r in reversed(self.rows) if r["feed"] == "SDO"), row)
+            freshness = "SAVED"
+            if last_sdo["status"] == "error":
+                freshness = "FEED ERROR"
+            elif row["status"] == "stale" or (self.worker and not 0 <= time.time() - row["sample"] <= 1800):
+                freshness = "STALE"
+            elif self.worker:
+                freshness = row["status"].upper()
+            c.create_text(
+                w / 2,
+                h - 11,
+                text=f"{freshness}  •  SDO 171 Å  •  {time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(row['sample']))}",
+                fill=GOLD if freshness in ("STALE", "FEED ERROR") else DIM,
+                font=(MONO, 7),
+            )
+        except (ValueError, OSError, Image.DecompressionBombError):
+            c.create_text(w / 2, h / 2, text="Solar frame missing or unreadable", fill=GOLD, font=(MONO, 9, "bold"))
+
+        self.draw_anomaly_popup(c, w, h)
+
     def toggle_rotate(self):
         self.auto_rotate = not self.auto_rotate
         self.rot_btn.config(
-            text=f"AUTO-ROTATE: {'ON' if self.auto_rotate else 'OFF'}",
+            text=f"SPIN: {'ON' if self.auto_rotate else 'OFF'}",
             fg=CYAN if self.auto_rotate else DIM,
         )
 
@@ -1385,7 +1686,7 @@ class App:
                 return
         self.drag_origin = (event.x, event.y, self.lon, self.lat)
         self.auto_rotate = False
-        self.rot_btn.config(text="AUTO-ROTATE: OFF", fg=DIM)
+        self.rot_btn.config(text="SPIN: OFF", fg=DIM)
 
     def on_globe_drag(self, event):
         if not self.drag_origin:
@@ -1479,19 +1780,32 @@ class App:
                 highlightbackground=CYAN,
             )
 
-    def quick_solar(self):
+    def quick_solar(self, switch_to_sun=True):
+        if switch_to_sun:
+            self.set_view_mode("sun")
         if self.workers or self.monitor:
-            self.show("live")
+            if not self.worker:
+                self.follow = True
             return
-        self.minutes.set("60")
+        try:
+            n = int(self.solar_duration_var.get().strip())
+            if not 1 <= n <= 1440:
+                raise ValueError
+        except ValueError:
+            messagebox.showerror("Duration", "Enter 1–1440 whole minutes (420 = 7 hours).")
+            return
+        self.minutes.set(str(n))
         self.start()
+        if not self.monitor:
+            return
         self.add_blip(40.01, -105.27, "NOAA-SWPC", GOLD)
         self.add_blip(38.99, -76.85, "SDO-AIA", GOLD)
         self.active_links = []
         self._set_intel("WATCH", "STARTING", GOLD)
+        hrs = f" ({n / 60:.1f}h)" if n >= 60 else ""
         append_line(
             self.geo_area,
-            "\n[LIVE WATCH] Starting 60-min monitor (GOES X-ray, SDO, Kp, Protons, RTSW IMF)…\n",
+            f"\n[LIVE WATCH] Starting {n}-min{hrs} solar watch (GOES X-ray, SDO, Kp, Protons, RTSW IMF)…\n",
         )
         self._update_stop_button()
 
@@ -1507,17 +1821,36 @@ class App:
             self._set_quick_busy(False)
             append_line(self.geo_area, f"=== [{clock(time.time())} UTC] STOPPED BY OPERATOR ===\n")
             return
-        if self.worker or self.monitor:
+        if self.workers and not self.worker:
+            for folder in HOME.iterdir():
+                if re.fullmatch(r"\d{8}T\d{12}Z", folder.name) and (folder / "monitor.jsonl").is_file() and match(folder, self.workers):
+                    self.select(folder)
+                    break
+        if self.worker:
             self.stop()
 
     def _update_stop_button(self):
         if not hasattr(self, "geo_stop_btn"):
             return
-        can_stop = bool(self.busy or self.worker or self.monitor or self.workers)
+        can_stop = bool(self.active_proc or self.worker or self.workers)
         self.geo_stop_btn.config(state="normal" if can_stop else "disabled")
-        self.solar_quick_btn.config(
-            text="◉ VIEW LIVE WATCH" if (self.workers or self.monitor) else "◉ START LIVE WATCH (60m)"
-        )
+        dur_txt = self.solar_duration_var.get().strip() or "420"
+        if self.workers or self.monitor:
+            self.geo_minutes.config(state="disabled")
+            self.solar_quick_btn.config(
+                text="☀ VIEW SUN WATCH",
+                bg=MINT,
+                fg=BG,
+                highlightbackground=MINT,
+            )
+        else:
+            self.geo_minutes.config(state="normal")
+            self.solar_quick_btn.config(
+                text=f"☀ RUN SUN WATCH ({dur_txt}m)",
+                bg=GOLD,
+                fg=BG,
+                highlightbackground=GOLD,
+            )
 
     def handle_quick(self, action_key):
         if action_key == "open-live":
@@ -1696,7 +2029,11 @@ class App:
                 self.op_timer.config(text="00:00", fg=DIM)
 
             if self.key == "geoscape":
-                self.draw_globe()
+                if self.view_mode == "sun":
+                    if self.anomaly_popup:
+                        self.draw_geo_sun()
+                else:
+                    self.draw_globe()
                 self.draw_visualizer()
         finally:
             self.root.after(55, self.animate)
@@ -1827,7 +2164,7 @@ class App:
 
         ns = "N" if self.lat >= 0 else "S"
         ew = "E" if self.lon >= 0 else "W"
-        self.coords_lbl.config(text=f"{abs(self.lat):.1f}°{ns}  {abs(self.lon):.1f}°{ew}")
+        self.coords_lbl.config(text=f"{abs(self.lat):.0f}°{ns} {abs(self.lon):.0f}°{ew}")
 
         self.draw_anomaly_popup(c, w, h)
 
@@ -2047,9 +2384,8 @@ class App:
         controls = box(self.live, BG)
         controls.pack(fill="x")
         self.minutes = ttk.Combobox(
-            controls, values=[3, 15, 30, 60, 360, 1440], width=6, font=(FONT, 11)
+            controls, textvariable=self.solar_duration_var, values=["3", "15", "30", "60", "420", "1440"], width=6, font=(FONT, 11)
         )
-        self.minutes.set("60")
         self.minutes.pack(side="left")
         label(controls, " minutes   ", 10, DIM).pack(side="left")
         self.start_button = button(controls, "Start", self.start, True)
@@ -2119,6 +2455,8 @@ class App:
         self.worker = match(self.folder, self.workers)
         if self.worker:
             p, minutes, start = self.worker
+            if self.solar_duration_var.get() != str(minutes):
+                self.solar_duration_var.set(str(minutes))
             elapsed = time.time() - start
             remaining = f"Running   /   PID {p.pid}    •    {duration(elapsed)} elapsed    •    {duration(minutes * 60 - elapsed)} left"
             self.progress["value"] = min(100, 100 * elapsed / (60 * minutes))
@@ -2131,6 +2469,30 @@ class App:
                 else "Ready to start"
             )
         self.state.config(text=remaining, fg=MINT if self.worker else DIM)
+        if hasattr(self, "geo_solar_status"):
+            short_polls = len({r.get("poll") for r in self.rows})
+            if self.worker:
+                p, minutes, start = self.worker
+                elapsed = time.time() - start
+                self.geo_solar_status.config(
+                    text=f"WATCH ACTIVE  •  {duration(minutes * 60 - elapsed)} left  •  {short_polls} polls",
+                    fg=MINT,
+                )
+                self.geo_solar_progress["value"] = min(100, 100 * elapsed / (60 * minutes))
+            elif self.folder and (self.folder / "complete").exists():
+                self.geo_solar_status.config(
+                    text=f"WATCH COMPLETE  •  {short_polls} polls saved",
+                    fg=CYAN,
+                )
+                self.geo_solar_progress["value"] = 100
+            else:
+                self.geo_solar_status.config(
+                    text=f"SOLAR WATCH: IDLE  •  {short_polls} saved polls" if short_polls else "SOLAR WATCH: IDLE  •  READY TO START",
+                    fg=DIM,
+                )
+                self.geo_solar_progress["value"] = 0
+        if self.view_mode == "sun":
+            self.draw_geo_sun()
         self.pulse.config(
             text="● LIVE WATCH" if self.workers else ("● RUNNING" if self.busy else "● STANDBY"),
             fg=GOLD if self.busy else (MINT if self.workers else CYAN),
@@ -2933,5 +3295,22 @@ if __name__ == "__main__":
             "No Linux display server found (DISPLAY / WAYLAND_DISPLAY unset). "
             "Run headless CLI subcommands instead (e.g. xenolink live 30, xenolink seti-scan, xenolink demo)."
         )
-    App(root := tk.Tk(), Path(sys.argv[1]))
+    import argparse
+
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("exe", nargs="?")
+    parser.add_argument("--view", choices=["globe", "sun"], default="globe")
+    parser.add_argument("--solar-minutes", type=int, default=420)
+    parser.add_argument("--start-solar", action="store_true")
+    opts, _unknown = parser.parse_known_args()
+    default_exe = Path(globals().get("__file__", "gui.py")).resolve().parents[1] / "target" / "release" / (
+        "xenolink.exe" if sys.platform == "win32" else "xenolink"
+    )
+    App(
+        root := tk.Tk(),
+        Path(opts.exe) if opts.exe else default_exe,
+        initial_view=opts.view,
+        solar_minutes=opts.solar_minutes,
+        auto_start_solar=opts.start_solar,
+    )
     root.mainloop()

@@ -31,11 +31,32 @@ with tempfile.TemporaryDirectory() as tmp:
     assert not app.rows
     assert len(app.icons) == 10, len(app.icons)
     assert set(gui.TOOL_HELP.keys()).issubset(app.help_badges.keys())
+    assert "globe-info" in app.help_badges
     for key, badge in app.help_badges.items():
         badge._show()
         root.update()
         assert badge.tip is not None, key
         badge._hide()
+    # Verify Globe <-> Sun toggle and dynamic (i) badge on Geoscape screen
+    assert app.view_mode == "globe"
+    assert app.globe_info_badge.symbol == "i"
+    assert "mostly decorative" in app.globe_info_badge.text
+    app.view_sun_btn.invoke()
+    root.update()
+    assert app.view_mode == "sun"
+    assert "NASA SDO" in app.globe_info_badge.text
+    app.globe_info_badge._show()
+    root.update()
+    assert app.globe_info_badge.tip is not None
+    app.globe_info_badge._hide()
+    app.view_globe_btn.invoke()
+    root.update()
+    assert app.view_mode == "globe"
+    assert app.solar_duration_var.get() == "420"
+    app.geo_minutes.set("120")
+    assert app.minutes.get() == "120"
+    app.minutes.set("420")
+    assert app.geo_minutes.get() == "420"
     assert set(gui.QUICK_ACTION_HELP.keys()) == set(app.quick_buttons.keys())
     assert set(gui.QUICK_ACTION_HELP.keys()) == set(app.quick_tips.keys())
     for key, tip in app.quick_tips.items():
@@ -90,9 +111,10 @@ with tempfile.TemporaryDirectory() as tmp:
             ),
             patch.object(gui, "active", owned),
         ):
-            app.minutes.set("2")
-            app.start_button.config(state="normal")
-            app.start_button.invoke()
+            app.nav["geoscape"].invoke()
+            app.geo_minutes.set("2")
+            app.solar_quick_btn.invoke()
+            assert app.view_mode == "sun"
             monitor = app.monitor
             wait_for(lambda: app.worker and len(app.rows) >= 3)
             assert app.worker[0].ppid() == monitor.pid and app.folder.parent == gui.HOME
@@ -103,7 +125,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 flush=True,
             )
             with patch.object(gui.messagebox, "askyesno", return_value=True):
-                app.stop_button.invoke()
+                app.geo_stop_btn.invoke()
             wait_for(lambda: monitor.poll() is not None)
             assert monitor.returncode == 0 and (app.folder / "stop.request").exists()
             print("Controlled stop OK")

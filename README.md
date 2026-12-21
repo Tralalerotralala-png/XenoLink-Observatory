@@ -7,7 +7,7 @@
 
 **Dedicated software built to probe for alien, extraterrestrial, and otherworldly contact—without fooling yourself.**
 
-XenoLink Observatory (`v0.6.1`) is a local-first toolkit for Windows and Linux with a desktop app and a command-line interface. It searches for signs of contact across **three distinct frontiers**—deep-space radio signals, unusual events in the sky and on the ground, and unexpected patterns in streams of random bits.
+XenoLink Observatory (`v0.6.2`) is a local-first toolkit for Windows and Linux with a desktop app and a command-line interface. It searches for signs of contact across **three distinct frontiers**—deep-space radio signals, unusual events in the sky and on the ground, and unexpected patterns in streams of random bits.
 
 A promising signal can come from a solar storm, a nearby transmitter, a passing aircraft, or a software artifact. XenoLink helps you check those explanations first. It monitors six live NOAA and NASA space-weather feeds and can use `rtl_tcp` radio receivers and `dump1090` aircraft tracks. You can analyze Blimpy/TurboSETI HDF5 waterfalls, check the analysis against Voyager 1’s recorded radio carrier, test a hardware random number generator for bias, and run two-phase blinded field experiments.
 
@@ -16,6 +16,14 @@ For unfamiliar bitstreams, XenoLink can measure structure and complexity without
 *Synthetic benchmarks have their own controls, including `--simulate`, `demo`, and dedicated buttons in the desktop app.*
 
 [**Download XenoLink.exe for Windows x64**](https://github.com/Tralalerotralala-png/XenoLink-Observatory/releases/latest/download/XenoLink.exe) · [**Download Linux x86_64 (.tar.gz)**](https://github.com/Tralalerotralala-png/XenoLink-Observatory/releases/latest/download/xenolink-linux-x86_64.tar.gz) · [Release notes & checksums](https://github.com/Tralalerotralala-png/XenoLink-Observatory/releases/latest) · [Build from source](docs/build.md)
+
+## Start a Sun Watch
+
+Geoscape is a mostly decorative globe. Drag it to explore feed locations and observatory landmarks. The highlighted locations show NOAA and NASA feed activity. Reference pins have no live telescope connection.
+
+Choose **1–1,440 minutes** in the Operations Deck and click **Run Sun Watch**. The view switches to the Sun and checks six feeds every minute. Use **Globe** and **Sun** to switch views while the watch continues. **Stop** ends the watch after confirmation. Saved frames show the file time in UTC and a warning when stale.
+
+![Sun Watch with NASA imagery and watch progress](docs/sun.png)
 
 ![Geoscape with the operations deck and space-weather measurements](docs/geoscape.png)
 
@@ -31,7 +39,7 @@ Every panel, Operations Deck button, live telemetry card, and run button in the 
 
 | Panel / Tool | Mode | What It Does & What It Achieves |
 | :--- | :--- | :--- |
-| **Geoscape** | Live / Ref | Status globe & live telemetry overview. Shows active NOAA/NASA space-weather endpoints (`SWPC`, `SDO`), recent run status, and passive observatory reference pins (no decorative radio links). |
+| **Geoscape** | Live / Ref | Switch between the globe and NASA’s Sun view. Start a watch directly from the Operations Deck. Shows active NOAA/NASA space-weather endpoints (`SWPC`, `SDO`), recent run status, and passive observatory reference pins (no decorative radio links). |
 | **Solar monitor** | Live | Live 6-feed NOAA/NASA poller. Logs GOES X-rays, SDO 171 A imagery, Kp index, proton flux, and DSCOVR magnetometer data to local JSONL with SHA-256 deduplication. |
 | **Filterbank HDF5** (`voyager`) | Real DSP | Decodes any Blimpy/TurboSETI `.h5` waterfall file with multi-peak de-drifting track search, or downloads the SHA-256 verified Berkeley Voyager 1 calibration fixture (`-0.37411 Hz/s`). |
 | **SETI scan** | Hardware / File | Narrowband RF candidate & RFI filter. Connects to an `rtl_tcp` SDR or reads raw `cu8` I/Q files (up to 262,144-pt multi-slice waterfall FFT with DC removal, sub-bin parabolic peak interpolation, OLS Doppler drift, and optional `--off-source-iq` RFI veto). |

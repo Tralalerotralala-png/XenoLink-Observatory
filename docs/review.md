@@ -1,4 +1,4 @@
-# v0.6.1 release review
+# v0.6.2 release review
 
 Windows x64 and Linux x86_64, Rust stable (zero external crates), Python 3.11+ (packaged with CPython 3.14 on both platforms). This is a single-user desktop and CLI application. See [build instructions and recovery steps](build.md) and [privacy and troubleshooting](../README.md#privacy--troubleshooting).
 
