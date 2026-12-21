@@ -17,6 +17,9 @@ pub struct EntropyEpochReport {
     pub lag1_autocorrelation: f64,
     pub autocorr_corrected_z: f64,
     pub control_corrected_z: f64,
+    pub empirical_trial_sd: f64,
+    pub control_empirical_sd: f64,
+    pub calibration_ok: bool,
     pub chi_square: f64,
     pub significant_after_controls: bool,
 }
@@ -81,9 +84,14 @@ impl PreRegisteredEpoch {
             });
         }
 
-        let (raw_z, rho, corr_z, chi_sq) = Self::analyze_series(&self.active_sums);
-        let (_, _, ctrl_corr_z, _) = Self::analyze_series(&self.control_sums);
-        let significant = corr_z.abs() >= 5.0 && ctrl_corr_z.abs() < 2.0;
+        let (raw_z, rho, corr_z, chi_sq, emp_sd) = Self::analyze_series(&self.active_sums);
+        let (_, _, ctrl_corr_z, _, ctrl_sd) = Self::analyze_series(&self.control_sums);
+
+        // Online calibration gate: reject runs whose within-trial bit clumping inflates
+        // trial-Z standard deviation far above 1.0 (e.g. coarse timer aliasing) or where
+        // the parallel control stream itself breaks >= 3σ.
+        let calibration_ok = emp_sd <= 1.45 && ctrl_sd <= 1.45 && ctrl_corr_z.abs() < 3.0;
+        let significant = calibration_ok && corr_z.abs() >= 5.0 && ctrl_corr_z.abs() < 2.0;
 
         Ok(EntropyEpochReport {
             epoch_id: self.epoch_id.clone(),
@@ -92,12 +100,15 @@ impl PreRegisteredEpoch {
             lag1_autocorrelation: rho,
             autocorr_corrected_z: corr_z,
             control_corrected_z: ctrl_corr_z,
+            empirical_trial_sd: emp_sd,
+            control_empirical_sd: ctrl_sd,
+            calibration_ok,
             chi_square: chi_sq,
             significant_after_controls: significant,
         })
     }
 
-    fn analyze_series(sums: &[u32]) -> (f64, f64, f64, f64) {
+    fn analyze_series(sums: &[u32]) -> (f64, f64, f64, f64, f64) {
         let mu0 = 100.0;
         let sigma0 = 50.0_f64.sqrt();
         let zs: Vec<f64> = sums.iter().map(|&x| (x as f64 - mu0) / sigma0).collect();
@@ -116,6 +127,11 @@ impl PreRegisteredEpoch {
                 num += d * (zs[i + 1] - mean_z);
             }
         }
+        let emp_sd = if zs.len() > 1 {
+            (den / ((zs.len() - 1) as f64)).sqrt()
+        } else {
+            1.0
+        };
         let rho = if den > 1e-12 {
             (num / den).clamp(-0.95, 0.95)
         } else {
@@ -128,7 +144,7 @@ impl PreRegisteredEpoch {
             1.0
         };
         let corrected_z = raw_stouffer_z / inflation;
-        (raw_stouffer_z, rho, corrected_z, chi_sq)
+        (raw_stouffer_z, rho, corrected_z, chi_sq, emp_sd)
     }
 }
 
@@ -177,7 +193,19 @@ impl Blc1VerificationFilter {
         catalog_rfi_hits: &[NarrowbandHit],
         min_snr: f64,
     ) -> RfiVerdict {
-        if hit.bandwidth_hz > 15.0 {
+        Self::verify_with_max_bw(hit, catalog_rfi_hits, min_snr, 15.0)
+    }
+
+    /// Verifies a narrowband hit using a channel-aware maximum bandwidth cap
+    /// (clamped to <= 100 Hz, below natural astrophysical thermal line widths).
+    pub fn verify_with_max_bw(
+        hit: &NarrowbandHit,
+        catalog_rfi_hits: &[NarrowbandHit],
+        min_snr: f64,
+        max_bandwidth_hz: f64,
+    ) -> RfiVerdict {
+        let bw_cap = max_bandwidth_hz.clamp(1.0, 100.0);
+        if hit.bandwidth_hz > bw_cap {
             return RfiVerdict::RejectedBroadbandAstrophysical;
         }
         if hit.snr < min_snr {
@@ -388,12 +416,14 @@ pub struct SightlineRay {
 }
 
 impl SightlineRay {
+    /// Constructs a 3D ENU `[East, North, Up]` unit sightline ray from standard
+    /// geographic compass azimuth (`0° = North`, `90° = East`, clockwise) and elevation.
     pub fn from_az_el(origin_enu_m: [f64; 3], azimuth_deg: f64, elevation_deg: f64) -> Self {
         let az = azimuth_deg.to_radians();
         let el = elevation_deg.to_radians();
         Self {
             origin_enu_m,
-            unit_dir: [el.cos() * az.cos(), el.cos() * az.sin(), el.sin()],
+            unit_dir: [el.cos() * az.sin(), el.cos() * az.cos(), el.sin()],
         }
     }
 }
@@ -603,6 +633,33 @@ mod tests {
         assert_eq!(
             Blc1VerificationFilter::run_synthetic_injection_recall(8.0),
             1.0
+        );
+    }
+
+    #[test]
+    fn compass_azimuth_maps_north_and_east_to_enu() {
+        let north = SightlineRay::from_az_el([0.0, 0.0, 0.0], 0.0, 0.0);
+        assert!(north.unit_dir[0].abs() < 1e-9);
+        assert!((north.unit_dir[1] - 1.0).abs() < 1e-9);
+        let east = SightlineRay::from_az_el([0.0, 0.0, 0.0], 90.0, 0.0);
+        assert!((east.unit_dir[0] - 1.0).abs() < 1e-9);
+        assert!(east.unit_dir[1].abs() < 1e-9);
+    }
+
+    #[test]
+    fn sdr_bandwidth_cap_accepts_unresolved_65k_fft_narrowband_peak() {
+        let hit = NarrowbandHit {
+            id: "SDR-BIN-1024".into(),
+            freq_mhz: 1420.406,
+            bandwidth_hz: 31.25,
+            drift_hz_per_s: -0.37,
+            snr: 14.0,
+            seen_in_on_source: true,
+            seen_in_off_source: false,
+        };
+        assert_eq!(
+            Blc1VerificationFilter::verify_with_max_bw(&hit, &[], 8.0, 46.875),
+            RfiVerdict::PromotedSignalOfInterest
         );
     }
 

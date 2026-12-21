@@ -157,9 +157,9 @@ impl BetaVaeManifold {
                 for j in 0..self.latent_dim {
                     let mut m = self.b_mu[j];
                     let mut lv = self.b_logvar[j];
-                    for i in 0..self.input_dim {
-                        m += self.w_mu[j][i] * x[i];
-                        lv += self.w_logvar[j][i] * x[i];
+                    for (i, &xi) in x.iter().enumerate().take(self.input_dim) {
+                        m += self.w_mu[j][i] * xi;
+                        lv += self.w_logvar[j][i] * xi;
                     }
                     lv = lv.clamp(-6.0, 2.0);
                     let e = rng.next_normal();
@@ -175,26 +175,26 @@ impl BetaVaeManifold {
                 let inv_d = 2.0 / self.input_dim as f64;
                 for i in 0..self.input_dim {
                     let mut pre = self.b_dec[i];
-                    for j in 0..self.latent_dim {
-                        pre += self.w_dec[i][j] * z[j];
+                    for (j, &zj) in z.iter().enumerate().take(self.latent_dim) {
+                        pre += self.w_dec[i][j] * zj;
                     }
                     let sig = Self::sigmoid(pre);
                     d_pre_dec[i] = inv_d * (sig - x[i]) * sig * (1.0 - sig);
                 }
 
                 let mut d_z = vec![0.0; self.latent_dim];
-                for j in 0..self.latent_dim {
+                for (j, dz) in d_z.iter_mut().enumerate().take(self.latent_dim) {
                     let mut acc = 0.0;
-                    for i in 0..self.input_dim {
-                        acc += d_pre_dec[i] * self.w_dec[i][j];
+                    for (i, &dp) in d_pre_dec.iter().enumerate().take(self.input_dim) {
+                        acc += dp * self.w_dec[i][j];
                     }
-                    d_z[j] = acc;
+                    *dz = acc;
                 }
 
-                for i in 0..self.input_dim {
-                    self.b_dec[i] -= lr * d_pre_dec[i];
-                    for j in 0..self.latent_dim {
-                        self.w_dec[i][j] -= lr * d_pre_dec[i] * z[j];
+                for (i, &dp) in d_pre_dec.iter().enumerate().take(self.input_dim) {
+                    self.b_dec[i] -= lr * dp;
+                    for (j, &zj) in z.iter().enumerate().take(self.latent_dim) {
+                        self.w_dec[i][j] -= lr * dp * zj;
                     }
                 }
 
@@ -205,9 +205,9 @@ impl BetaVaeManifold {
                         d_z[j] * 0.5 * std_z[j] * eps[j] + kl_scale * 0.5 * (logvar[j].exp() - 1.0);
                     self.b_mu[j] -= lr * d_mu;
                     self.b_logvar[j] -= lr * d_lv;
-                    for i in 0..self.input_dim {
-                        self.w_mu[j][i] -= lr * d_mu * x[i];
-                        self.w_logvar[j][i] -= lr * d_lv * x[i];
+                    for (i, &xi) in x.iter().enumerate().take(self.input_dim) {
+                        self.w_mu[j][i] -= lr * d_mu * xi;
+                        self.w_logvar[j][i] -= lr * d_lv * xi;
                     }
                 }
             }
@@ -230,27 +230,27 @@ impl BetaVaeManifold {
         let mut mu = vec![0.0; self.latent_dim];
         let mut kl = 0.0;
 
-        for j in 0..self.latent_dim {
+        for (j, mu_j) in mu.iter_mut().enumerate().take(self.latent_dim) {
             let mut m = self.b_mu[j];
             let mut lv = self.b_logvar[j];
-            for i in 0..self.input_dim {
-                m += self.w_mu[j][i] * x[i];
-                lv += self.w_logvar[j][i] * x[i];
+            for (i, &xi) in x.iter().enumerate().take(self.input_dim) {
+                m += self.w_mu[j][i] * xi;
+                lv += self.w_logvar[j][i] * xi;
             }
             lv = lv.clamp(-6.0, 2.0);
-            mu[j] = m;
+            *mu_j = m;
             kl += -0.5 * (1.0 + lv - m * m - lv.exp());
         }
         kl /= self.latent_dim.max(1) as f64;
 
         let mut mse = 0.0;
-        for i in 0..self.input_dim {
+        for (i, &xi) in x.iter().enumerate().take(self.input_dim) {
             let mut pre = self.b_dec[i];
-            for j in 0..self.latent_dim {
-                pre += self.w_dec[i][j] * mu[j];
+            for (j, &mu_j) in mu.iter().enumerate().take(self.latent_dim) {
+                pre += self.w_dec[i][j] * mu_j;
             }
             let x_hat = Self::sigmoid(pre);
-            mse += (x_hat - x[i]).powi(2);
+            mse += (x_hat - xi).powi(2);
         }
         mse /= self.input_dim.max(1) as f64;
 

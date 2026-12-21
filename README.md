@@ -5,11 +5,23 @@
 
 # XenoLink Observatory
 
-**XenoLink Observatory** (v0.6.0) is a zero-dependency, local-first space-weather monitor and signal-testing workbench for Windows, Linux, and CLI. It polls six live NOAA/NASA solar and geomagnetic feeds, connects directly to `rtl_tcp` SDRs and `dump1090` ADS-B receivers, samples OS or hardware entropy devices, executes untrusted SKI/Rosetta payloads inside an OS-confined worker process, and runs deterministic RFI-veto, 3D triangulation, and spectral-anomaly checks on real I/Q, HDF5 filterbank, and CSV datasets. Optional synthetic benchmarks are strictly separated behind explicit `--simulate` / `demo` flags and dedicated GUI buttons.
+**Dedicated software built to probe for alien, extraterrestrial, and otherworldly contact—without fooling yourself.**
+
+XenoLink Observatory (`v0.6.1`) is a local-first toolkit for Windows and Linux with a desktop app and a command-line interface. It searches for signs of contact across **three distinct frontiers**—deep-space radio signals, unusual events in the sky and on the ground, and unexpected patterns in streams of random bits.
+
+A promising signal can come from a solar storm, a nearby transmitter, a passing aircraft, or a software artifact. XenoLink helps you check those explanations first. It monitors six live NOAA and NASA space-weather feeds and can use `rtl_tcp` radio receivers and `dump1090` aircraft tracks. You can analyze Blimpy/TurboSETI HDF5 waterfalls, check the analysis against Voyager 1’s recorded radio carrier, test a hardware random number generator for bias, and run two-phase blinded field experiments.
+
+For unfamiliar bitstreams, XenoLink can measure structure and complexity without interpreting a message. Its Aegis sandbox runs supported programs in a separate, OS-restricted process. Optical transmission requires a threshold of cryptographic shares by default. Monitoring never sends an automatic reply.
+
+*Synthetic benchmarks have their own controls, including `--simulate`, `demo`, and dedicated buttons in the desktop app.*
 
 [**Download XenoLink.exe for Windows x64**](https://github.com/Tralalerotralala-png/XenoLink-Observatory/releases/latest/download/XenoLink.exe) · [**Download Linux x86_64 (.tar.gz)**](https://github.com/Tralalerotralala-png/XenoLink-Observatory/releases/latest/download/xenolink-linux-x86_64.tar.gz) · [Release notes & checksums](https://github.com/Tralalerotralala-png/XenoLink-Observatory/releases/latest) · [Build from source](docs/build.md)
 
-![Active monitoring with GOES readings and an AIA 171 Å solar image](docs/solar.png)
+![Geoscape with the operations deck and space-weather measurements](docs/geoscape.png)
+
+[Voyager calibration](docs/voyager.png) · [Simulation suite](docs/demo.png)
+
+![Saved observations with GOES readings and an AIA 171 Å solar image](docs/solar.png)
 
 *Solar imagery courtesy of NASA/SDO and the AIA science team. Space-weather feeds from NOAA SWPC.*
 
@@ -45,8 +57,8 @@ Every panel, Operations Deck button, live telemetry card, and run button in the 
 
 ## Quick Start (Windows, Linux & CLI)
 
-- **Windows GUI:** Save `XenoLink.exe` in a permanent folder and double-click it (standalone, unsigned — verify `Get-FileHash .\XenoLink.exe -Algorithm SHA256` against `SHA256SUMS.txt`). Session data stays in `%USERPROFILE%\Documents\XenoLink\<UTC session>`.
-- **Linux x86_64:** Extract `xenolink-linux-x86_64.tar.gz` (`tar -xzf xenolink-linux-x86_64.tar.gz`). Run `./xenolink-linux-x86_64/xenolink help` for the standalone CLI, or install `python3-tk`, `pillow`, and `psutil` to launch `./xenolink-linux-x86_64/xenolink gui`.
+- **Windows GUI:** Save `XenoLink.exe` in a permanent folder and double-click it (standalone, unsigned — verify `Get-FileHash .\XenoLink.exe -Algorithm SHA256` against `SHA256SUMS.txt`). Session data stays in `%USERPROFILE%\Documents\XenoLink\<UTC session>` (override anywhere with `XENOLINK_DATA_DIR`; Linux defaults to `$XDG_DATA_HOME/xenolink` unless `~/Documents/XenoLink` already exists).
+- **Linux x86_64** — Extract `xenolink-linux-x86_64.tar.gz` and run `./xenolink-linux-x86_64/XenoLink` on a glibc desktop system (built on Ubuntu 22.04). The capitalized launcher bundles Python, Tk and the analysis libraries. The lowercase `xenolink` executable is the CLI.
 - **CLI usage:** Bare `xenolink` prints help. Real hardware/file inputs are required by default; pass `--simulate` (or run `xenolink demo`) explicitly for offline synthetic benchmarks:
   - `xenolink live 60`
   - `xenolink seti-scan --rtl-tcp 127.0.0.1:1234 --freq-mhz 1420.405751 --fft-size 65536 --slices 8`
@@ -61,7 +73,7 @@ Every panel, Operations Deck button, live telemetry card, and run button in the 
 
 ## Privacy & Troubleshooting
 
-- No accounts, analytics, or outbound uploads. Only the linked NOAA/NASA feeds (and optional Berkeley calibration download) are contacted over HTTPS.
+- No accounts, analytics, or outbound uploads. Public feeds and the optional Berkeley recording use HTTPS. Optional receiver, aircraft and optical connections can use unencrypted TCP or HTTP. Use trusted endpoints.
 - Logs and error messages may include local paths; review files before sharing. See [docs/review.md](docs/review.md) for verification scope and limits.
 
 ## Support

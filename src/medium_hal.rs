@@ -239,26 +239,35 @@ impl QuantumEntropyBus {
         self.try_sample_raw_bits(n_bits).unwrap_or_default()
     }
 
-    /// Samples a single raw timing-jitter bit from pure OS monotonic clock deltas
-    /// (zero PRNG mixing).
+    /// Samples a single raw timing-jitter bit by counting CPU loop iterations needed
+    /// to cross an actual OS monotonic clock tick (works on both 100 ns Windows QPC
+    /// and 1 ns Linux TSC without PRNG mixing).
     fn sample_raw_jitter_bit() -> u8 {
         let t0 = Instant::now();
-        let mut acc = 0x5A5A_A5A5u64;
-        for step in 0..32u64 {
-            acc = std::hint::black_box(acc.rotate_left(5).wrapping_add(step ^ 0x9E37));
+        let mut iters: u64 = 0;
+        let mut acc: u64 = 0x5A5A_A5A5;
+        let mut ns: u64 = 0;
+        while iters < 4_096 {
+            acc = std::hint::black_box(acc.rotate_left(5).wrapping_add(iters ^ 0x9E37));
+            iters += 1;
+            let elapsed = t0.elapsed().as_nanos() as u64;
+            if elapsed > 0 {
+                ns = elapsed;
+                break;
+            }
         }
         let _ = std::hint::black_box(acc);
-        let ns = t0.elapsed().as_nanos() as u64;
-        ((ns ^ (ns >> 1) ^ (ns >> 2) ^ (ns >> 4)) & 1) as u8
+        let mixed = iters ^ (iters >> 1) ^ (iters >> 2) ^ ns ^ (ns >> 3);
+        (mixed & 1) as u8
     }
 
     /// Collects one byte of hardware timing jitter using Von Neumann debiasing
-    /// (with bounded fallback so coarse-timer VMs cannot livelock).
+    /// (up to 64 pairs per bit so coarse-timer VMs cannot livelock).
     fn sample_jitter_byte() -> u8 {
         let mut out: u8 = 0;
         for bit_idx in 0..8 {
             let mut chosen: Option<u8> = None;
-            for _ in 0..16 {
+            for _ in 0..64 {
                 let a = Self::sample_raw_jitter_bit();
                 let b = Self::sample_raw_jitter_bit();
                 if a != b {

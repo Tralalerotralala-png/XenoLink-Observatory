@@ -97,7 +97,21 @@ def flare_class(flux):
     return f"A{flux / 1e-8:.1f}"
 
 
-HOME = Path.home() / "Documents" / "XenoLink"
+def resolve_home():
+    override = os.environ.get("XENOLINK_DATA_DIR", "").strip()
+    if override:
+        return Path(override).expanduser()
+    if sys.platform == "win32":
+        return Path.home() / "Documents" / "XenoLink"
+    legacy = Path.home() / "Documents" / "XenoLink"
+    if legacy.exists():
+        return legacy
+    xdg = os.environ.get("XDG_DATA_HOME", "").strip()
+    base = Path(xdg).expanduser() if xdg else Path.home() / ".local" / "share"
+    return base / "xenolink"
+
+
+HOME = resolve_home()
 
 # Tactical dark obsidian palette
 BG = "#060b10"
@@ -305,7 +319,7 @@ def active():
             if args[1:2] != ["live"]:
                 continue
             for child in p.children():
-                if child.name().lower() not in ("python.exe", "python", "python3"):
+                if not child.name().lower().startswith("python"):
                     continue
                 cmd = child.cmdline()
                 if cmd[1:3] == ["-I", "-c"] and "monitor.jsonl" in cmd[3]:
@@ -518,15 +532,35 @@ def explain_result(key, raw_output, is_live=False, rc=0):
     elif key == "entropy-epoch":
         m_z = re.search(r"Corr Z:\s*([+-]?[\d.]+)", t)
         m_ctrl = re.search(r"Control Z:\s*([+-]?[\d.]+)", t)
-        sig = ">=5σ: true" in t.lower() or ">=5σ: true" in t
+        m_sd = re.search(r"trial_SD:\s*([\d.]+)/([\d.]+)", t)
+        cal_failed = "cal_ok: false" in t.lower()
+        sig = ">=5σ: true" in t.lower()
         if m_z:
             z = float(m_z.group(1))
             cz = float(m_ctrl.group(1)) if m_ctrl else 0.0
-            lines.append(f"• Finding: Active Z-score = {z:+.2f} | Control Z-score = {cz:+.2f} | 5σ anomaly = {'YES' if sig else 'NO'}.")
-            lines.append(
-                "• Meaning: Think of Z-score like coin-flip luck. Between -2 and +2 is completely normal randomness; 5+ is wildly unlikely by chance. "
-                + ("This run crossed 5σ while the control stayed quiet — double-check hardware cabling/temperature and repeat with a fresh pre-registered run." if sig else "Your random source behaved normally with no statistically significant bias.")
+            sd_note = (
+                f" | Trial SD = {m_sd.group(1)}/{m_sd.group(2)}" if m_sd else ""
             )
+            bad_ctrl = cal_failed or abs(cz) >= 3.0 or (abs(z) >= 5.0 and not sig)
+            lines.append(
+                f"• Finding: Active Z-score = {z:+.2f} | Control Z-score = {cz:+.2f}{sd_note} | 5σ anomaly = {'YES' if sig else 'NO'}."
+            )
+            if sig:
+                meaning = (
+                    "This calibrated run crossed 5σ while the parallel control stayed quiet — "
+                    "still verify hardware cabling/temperature and replicate with a single fresh pre-registered long epoch before drawing conclusions."
+                )
+            elif bad_ctrl:
+                meaning = (
+                    "CONTROL / CALIBRATION FAILURE — the control stream or within-trial variance drifted far outside healthy randomness "
+                    "(common with coarse CPU timing jitter). Discard this run; use OS CSPRNG or a calibrated hardware RNG device instead."
+                )
+            else:
+                meaning = (
+                    "Think of Z-score like coin-flip luck. Between -2 and +2 is normal randomness; 5+ is wildly unlikely by chance. "
+                    "Both active and control streams behaved normally with no statistically significant bias."
+                )
+            lines.append("• Meaning: " + meaning)
 
     elif key == "sandbox-test":
         m_iso = re.search(r"isolation=([^\s\)]+)", t)
@@ -2430,6 +2464,7 @@ class App:
                 else None,
                 cwd=HOME,
                 creationflags=getattr(sp, "CREATE_NO_WINDOW", 0),
+                start_new_session=(os.name != "nt"),
                 stdin=sp.DEVNULL,
                 stdout=sp.DEVNULL,
                 stderr=sp.DEVNULL,
@@ -2884,5 +2919,12 @@ class App:
 
 
 if __name__ == "__main__":
+    if sys.platform.startswith("linux") and not (
+        os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
+    ):
+        sys.exit(
+            "No Linux display server found (DISPLAY / WAYLAND_DISPLAY unset). "
+            "Run headless CLI subcommands instead (e.g. xenolink live 30, xenolink seti-scan, xenolink demo)."
+        )
     App(root := tk.Tk(), Path(sys.argv[1]))
     root.mainloop()

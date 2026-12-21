@@ -5,14 +5,9 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
-    inputs:
-      tag:
-        description: "Existing or new tag to publish (e.g. v0.5.0)"
-        required: false
-        type: string
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-windows:
@@ -41,6 +36,10 @@ jobs:
         run: |
           Copy-Item target/release/xenolink.exe target/engine.exe
           python -m PyInstaller --noconfirm --onefile --windowed --noupx --name XenoLink --icon "$PWD\assets\xenolink.ico" --distpath dist --workpath target/pyi --specpath target --add-data "$PWD\assets;assets" --add-binary "$PWD\target\engine.exe;." --collect-all hdf5plugin --log-level WARN src/windows.py
+          if ($LASTEXITCODE) { throw "Packaging failed" }
+          $env:XENOLINK_DATA_DIR = "$env:RUNNER_TEMP\observatory-test"
+          $check = Start-Process -FilePath "$PWD\dist\XenoLink.exe" -ArgumentList "--smoke-test" -Wait -PassThru
+          if ($check.ExitCode) { throw "Standalone smoke test failed" }
           python tools/notices.py
           New-Item -ItemType Directory -Force -Path target/cli-win | Out-Null
           Copy-Item target/release/xenolink.exe target/cli-win/xenolink.exe
@@ -56,33 +55,28 @@ jobs:
           if-no-files-found: error
 
   build-linux:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      - name: Test and lint Rust engine
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - name: Install packaging dependencies
         run: |
-          cargo test --locked
-          cargo clippy --all-targets --locked -- -D warnings
-      - name: Build Linux release binary
+          sudo apt-get update -qq
+          sudo apt-get install -y xvfb xauth
+          python -m pip install -r tools/requirements.txt
+      - name: Test and package desktop and CLI
+        run: bash tools/build_linux.sh
+      - name: Test extracted standalone desktop
         run: |
-          RUSTFLAGS="--remap-path-prefix=$(pwd)=." cargo build --release --locked
-          ./target/release/xenolink --help
-          ./target/release/xenolink demo > /dev/null
-      - name: Package Linux x86_64 archive
-        run: |
-          STAGE="target/xenolink-linux-x86_64"
-          rm -rf "$STAGE" dist
-          mkdir -p "$STAGE/assets" dist
-          cp target/release/xenolink "$STAGE/xenolink"
-          chmod +x "$STAGE/xenolink"
-          cp assets/mark.png assets/mark.svg "$STAGE/assets/"
-          cp README.md LICENSE "$STAGE/"
-          cp packaging/linux/xenolink-observatory.desktop "$STAGE/xenolink.desktop"
-          cp packaging/linux/xenolink-live@.service "$STAGE/xenolink-live@.service"
-          tar -C target -czf dist/xenolink-linux-x86_64.tar.gz xenolink-linux-x86_64
+          tar -C "$RUNNER_TEMP" -xzf dist/xenolink-linux-x86_64.tar.gz
+          cd "$RUNNER_TEMP/xenolink-linux-x86_64"
+          ./xenolink --help
+          XENOLINK_DATA_DIR="$RUNNER_TEMP/observatory-test" timeout 90 xvfb-run -a ./XenoLink --smoke-test
       - uses: actions/upload-artifact@v4
         with:
           name: linux-release
@@ -90,6 +84,9 @@ jobs:
           if-no-files-found: error
 
   publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
     needs: [build-windows, build-linux]
     runs-on: ubuntu-latest
     steps:
@@ -98,43 +95,12 @@ jobs:
         with:
           path: release-assets
           merge-multiple: true
-      - name: Generate SHA256SUMS.txt
-        working-directory: release-assets
-        run: sha256sum * > SHA256SUMS.txt
-      - name: Publish GitHub Release
+      - name: Assemble verified release draft
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG_INPUT: ${{ inputs.tag }}
         run: |
-          TAG="${TAG_INPUT:-${GITHUB_REF_NAME}}"
-          cat > release-notes.md <<EOF
-          ## XenoLink Observatory ${TAG} · Windows x64 & Linux x86_64
-
-          ### Downloads
-          - **Windows Desktop (standalone GUI + embedded runtime, unsigned):** \`XenoLink.exe\`
-          - **Windows CLI:** \`xenolink-cli-windows-x86_64.zip\`
-          - **Linux x86_64 (native CLI + embedded GUI scripts, icon & .desktop entry):** \`xenolink-linux-x86_64.tar.gz\`
-          - **Checksums & notices:** \`SHA256SUMS.txt\`, \`ThirdPartyNotices.txt\`
-
-          ### Highlights
-          - **OS-isolated Aegis VM (real confinement):** Untrusted SKI/Rosetta payloads execute inside a dedicated `xenolink --aegis-worker` child process with parent-enforced Windows Job Objects (128 MB cap, 2s CPU, max 1 process, kill-on-close, full UI restrictions) + process mitigations (ACG, strict handles, no child process creation), or Linux `setrlimit` (`RLIMIT_AS`, `RLIMIT_CPU`, `RLIMIT_FSIZE=0`, `RLIMIT_CORE=0`), `PR_SET_NO_NEW_PRIVS`, and `unshare(CLONE_NEWUSER|CLONE_NEWNET)` fallback. Both benign payloads and hostile Omega bombs run inside the isolated worker with structured `HALT` reporting and zero silent in-process fallback.
-          - **Intuitive Operations Deck & telemetry hover tooltips:** Hover over any Operations Deck button, live telemetry card (`XRAY`, `KP`, `PROTON`, `IMF`, `WATCH`), sidebar module, or action button for instant plain-English descriptions and `LIVE` / `HARDWARE` / `SIMULATION` mode badges.
-          - **Plain-English result summaries:** Every completed run automatically appends a `PLAIN-ENGLISH SUMMARY (WHAT THIS MEANS)` section explaining data provenance, key numbers, and practical next steps in everyday language.
-          - **Upgraded real DSP, ADS-B 3D cone veto, & two-phase blinded protocols:** Multi-slice waterfall FFT (up to 262,144 pts), 3D ADS-B sightline cone veto, min-max normalized β-VAE, Bell-CHSH standard error & sigma, streaming zero-semantics quarantine, SHA-256 Shamir share provisioning (`--provision-shares` + GUI dialog), and two-phase OS-CSPRNG blinded schedule registration (`--register` + GUI dialog).
-          - **Linux packaging consolidated:** Includes `packaging/linux/xenolink-live@.service`, `packaging/linux/xenolink-observatory.desktop`, and `tools/build_linux.sh`.
-
-          ### Verify checksums
-          \`\`\`powershell
-          Get-FileHash .\XenoLink.exe -Algorithm SHA256
-          \`\`\`
-          \`\`\`bash
-          sha256sum -c SHA256SUMS.txt --ignore-missing
-          \`\`\`
-          EOF
-
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" release-assets/* --clobber
-            gh release edit "$TAG" --title "XenoLink Observatory ${TAG} · Windows & Linux" --notes-file release-notes.md --latest
-          else
-            gh release create "$TAG" release-assets/* --title "XenoLink Observatory ${TAG} · Windows & Linux" --notes-file release-notes.md --latest
-          fi
+          cp docs/{geoscape,solar,voyager,demo}.png release-assets/
+          (cd release-assets && sha256sum * > SHA256SUMS.txt)
+          gh release create "$GITHUB_REF_NAME" release-assets/* --verify-tag --draft \
+            --title "XenoLink Observatory $GITHUB_REF_NAME · Windows and Linux" \
+            --notes-file docs/release.md

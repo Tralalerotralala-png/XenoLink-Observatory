@@ -1,4 +1,4 @@
-"""Windows one-file entry point."""
+"""Windows and Linux one-file entry point."""
 import os
 import sys
 from pathlib import Path
@@ -16,4 +16,13 @@ else:
 
     root = tk.Tk()
     app = App(root, Path(sys._MEIPASS) / "engine.exe")
-    root.mainloop()
+    if sys.argv[1:] == ["--smoke-test"]:
+        import subprocess
+        import voyager
+        root.update()
+        subprocess.run([app.exe, "demo"], check=True, timeout=60,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        root.destroy()
+    else:
+        root.mainloop()

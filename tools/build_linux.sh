@@ -7,27 +7,28 @@ cd "${ROOT}"
 ARCH="$(uname -m)"
 export RUSTFLAGS="--remap-path-prefix=${ROOT}=."
 
-echo "[1/3] Testing, linting, and building Rust engine (release, --locked)..."
 cargo test --locked
 cargo clippy --all-targets --locked -- -D warnings
 cargo build --release --locked
-./target/release/xenolink --help > /dev/null
+./target/release/xenolink --help
 ./target/release/xenolink demo > /dev/null
 
+# Freeze the desktop and its worker together. The CLI remains separately usable.
 mkdir -p dist
-
-echo "[2/3] Packaging Linux ${ARCH} release archive..."
-STAGE="dist/xenolink-linux-${ARCH}"
-rm -rf "${STAGE}"
-mkdir -p "${STAGE}/assets"
-cp target/release/xenolink "${STAGE}/xenolink"
-chmod +x "${STAGE}/xenolink"
-cp assets/mark.png assets/mark.svg "${STAGE}/assets/"
-cp README.md LICENSE "${STAGE}/"
-cp packaging/linux/xenolink-observatory.desktop "${STAGE}/xenolink.desktop"
-cp packaging/linux/xenolink-live@.service "${STAGE}/xenolink-live@.service"
-tar -C dist -czf "dist/xenolink-linux-${ARCH}.tar.gz" "xenolink-linux-${ARCH}"
-sha256sum "dist/xenolink-linux-${ARCH}.tar.gz" > "dist/xenolink-linux-${ARCH}.tar.gz.sha256"
-
-echo "[3/3] Done:"
-cat "dist/xenolink-linux-${ARCH}.tar.gz.sha256"
+STAGE="$(mktemp -d "$ROOT/target/linux-stage.XXXXXX")"
+APP="$STAGE/xenolink-linux-$ARCH"
+mkdir -p "$APP/assets"
+cp target/release/xenolink target/engine.exe
+python -m PyInstaller --noconfirm --onefile --noupx --name XenoLink \
+  --distpath "$APP" --workpath target/pyi --specpath target \
+  --add-data "$ROOT/assets:assets" --add-binary "$ROOT/target/engine.exe:." \
+  --collect-all hdf5plugin --log-level WARN src/windows.py
+cp target/release/xenolink "$APP/xenolink"
+cp assets/mark.png assets/mark.svg "$APP/assets/"
+cp README.md LICENSE "$APP/"
+python tools/notices.py
+cp dist/ThirdPartyNotices.txt "$APP/"
+cp packaging/linux/xenolink-observatory.desktop "$APP/xenolink.desktop"
+cp packaging/linux/xenolink-live@.service "$APP/"
+chmod +x "$APP/XenoLink" "$APP/xenolink"
+tar -C "$STAGE" -czf "dist/xenolink-linux-$ARCH.tar.gz" "xenolink-linux-$ARCH"

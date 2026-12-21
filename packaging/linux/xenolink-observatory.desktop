@@ -2,7 +2,7 @@
 Type=Application
 Name=XenoLink Observatory
 Comment=Live solar space-weather monitor, Voyager 1 SETI calibration, and OS-isolated signal-vetting lab
-Exec=xenolink gui
+Exec=XenoLink
 Icon=xenolink
 Terminal=false
 Categories=Science;Astronomy;Education;

@@ -1,8 +1,8 @@
 [package]
 name = "xenolink"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2021"
 license-file = "LICENSE"
-description = "Zero-dependency Rust and Python signal-testing workbench for live NOAA/NASA space-weather monitoring, rtl_tcp SDR I/Q waterfall analysis, dump1090 3D ADS-B vetoing, OS-isolated Aegis sandbox, OS/device entropy testing, and CSV telemetry ingestion"
+description = "Dedicated software to probe for alien, extraterrestrial, and otherworldly contact with strict false-positive vetoes: live NOAA/NASA space weather, rtl_tcp SDR waterfall DSP, dump1090 3D ADS-B cone veto, OS-isolated Aegis sandbox, calibrated hardware entropy epochs, and blinded field protocols"
 
 [dependencies]

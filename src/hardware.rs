@@ -296,12 +296,18 @@ pub fn extract_waterfall_hits(
     sorted.sort_by(|a, b| a.total_cmp(b));
     let median = sorted[sorted.len() / 2].max(1e-18);
 
+    // Robust MAD noise scale (consistent with Gaussian standard deviation via 1.4826 * MAD).
+    let mut abs_devs: Vec<f64> = mean_power.iter().map(|&v| (v - median).abs()).collect();
+    abs_devs.sort_by(|a, b| a.total_cmp(b));
+    let mad = abs_devs[abs_devs.len() / 2];
+    let noise_sigma = (1.4826 * mad).max(median * 0.25).max(1e-18);
+
     let mut hits = Vec::new();
     for k in 1..fft_n {
         let p = mean_power[k];
         let prev = mean_power[(k + fft_n - 1) % fft_n];
         let next = mean_power[(k + 1) % fft_n];
-        let snr = p / median;
+        let snr = ((p - median) / noise_sigma).max(0.0);
         if snr >= min_snr && p >= prev && p >= next {
             // Parabolic sub-bin interpolation on the mean spectrum for accurate center frequency.
             let delta = parabolic_peak_offset(prev, p, next);
@@ -679,6 +685,7 @@ pub struct AircraftTrack {
     pub lat_deg: Option<f64>,
     pub lon_deg: Option<f64>,
     pub alt_baro_m: Option<f64>,
+    pub on_ground: bool,
 }
 
 /// Fetches parsed aircraft tracks from a local `dump1090` or `readsb` HTTP receiver
@@ -768,16 +775,23 @@ fn parse_dump1090_json_tracks(body: &str) -> Result<Vec<AircraftTrack>, String> 
                             let flight = json_extract_str(obj, "flight").map(|f| f.trim().to_string());
                             let lat_deg = json_extract_f64(obj, "lat");
                             let lon_deg = json_extract_f64(obj, "lon");
+                            let on_ground = json_extract_str(obj, "alt_baro")
+                                .is_some_and(|s| s.eq_ignore_ascii_case("ground"));
                             let alt_ft = json_extract_f64(obj, "alt_baro")
                                 .or_else(|| json_extract_f64(obj, "alt_geom"))
                                 .or_else(|| json_extract_f64(obj, "altitude"));
-                            let alt_baro_m = alt_ft.map(|ft| ft * 0.3048);
+                            let alt_baro_m = if on_ground {
+                                Some(0.0)
+                            } else {
+                                alt_ft.map(|ft| ft * 0.3048)
+                            };
                             tracks.push(AircraftTrack {
                                 hex,
                                 flight,
                                 lat_deg,
                                 lon_deg,
                                 alt_baro_m,
+                                on_ground,
                             });
                         }
                     }
@@ -835,10 +849,12 @@ pub fn adsb_matches_sightline<'a>(
     let mut best_match: Option<(&'a AircraftTrack, f64)> = None;
 
     for tr in tracks {
-        let (Some(lat), Some(lon)) = (tr.lat_deg, tr.lon_deg) else {
+        if tr.on_ground {
+            continue;
+        }
+        let (Some(lat), Some(lon), Some(alt)) = (tr.lat_deg, tr.lon_deg, tr.alt_baro_m) else {
             continue;
         };
-        let alt = tr.alt_baro_m.unwrap_or(10_000.0);
         let ac_enu = [
             (lon - station_lon_deg) * meters_per_deg_lon,
             (lat - station_lat_deg) * meters_per_deg_lat,
@@ -1311,23 +1327,28 @@ mod tests {
             let (mut sock, _) = listener.accept().unwrap();
             let mut req = [0u8; 256];
             let _ = sock.read(&mut req);
-            let body = r#"{"now":1,"aircraft":[{"hex":"a1b2c3","flight":"UAL123 ","lat":20.68,"lon":-101.35,"alt_baro":10000},{"hex":"d4e5f6","lat":22.0,"lon":-103.0,"alt_baro":35000}]}"#;
+            let body = r#"{"now":1,"aircraft":[{"hex":"a1b2c3","flight":"UAL123 ","lat":20.68,"lon":-101.35,"alt_baro":10000},{"hex":"gnd001","lat":20.67,"lon":-101.34,"alt_baro":"ground"},{"hex":"d4e5f6","lat":22.0,"lon":-103.0,"alt_baro":35000}]}"#;
             let resp = format!("HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n{body}");
             sock.write_all(resp.as_bytes()).unwrap();
         });
         let tracks = fetch_dump1090_aircraft(&addr).unwrap();
         server.join().unwrap();
-        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks.len(), 3);
         assert_eq!(tracks[0].hex, "a1b2c3");
         assert_eq!(tracks[0].flight.as_deref(), Some("UAL123"));
+        assert!(tracks[1].on_ground);
 
-        // Ray pointing straight north-up toward the first aircraft vs. far away.
-        let ray_north = SightlineRay::from_az_el([0.0, 0.0, 0.0], 90.0, 45.0);
+        // Geographic compass azimuth: 0 deg = true North, 90 deg = East, 180 deg = South.
+        let ray_north = SightlineRay::from_az_el([0.0, 0.0, 0.0], 0.0, 45.0);
         let matched = adsb_matches_sightline(&tracks, 20.67, -101.35, 1700.0, &[ray_north], 25.0);
         assert!(matched.is_some());
         assert_eq!(matched.unwrap().0.hex, "a1b2c3");
 
-        let ray_south = SightlineRay::from_az_el([0.0, 0.0, 0.0], 270.0, 45.0);
+        // Grounded aircraft directly east must NOT trigger a high-elevation sky veto.
+        let ray_east_high = SightlineRay::from_az_el([0.0, 0.0, 0.0], 90.0, 60.0);
+        assert!(adsb_matches_sightline(&tracks, 20.67, -101.35, 1700.0, &[ray_east_high], 20.0).is_none());
+
+        let ray_south = SightlineRay::from_az_el([0.0, 0.0, 0.0], 180.0, 45.0);
         assert!(adsb_matches_sightline(&tracks, 20.67, -101.35, 1700.0, &[ray_south], 15.0).is_none());
     }
 

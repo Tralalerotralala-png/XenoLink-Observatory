@@ -512,15 +512,38 @@ impl AegisIsolatedRunner {
             let _ = stdin.write_all(req.as_bytes());
         }
 
+        // Drain stdout and stderr concurrently on bounded reader threads before waiting
+        // so large worker output cannot deadlock on full OS pipe buffers.
+        let stdout_handle = child.stdout.take().map(|out_pipe| {
+            thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = out_pipe.take(1024 * 1024).read_to_end(&mut buf);
+                buf
+            })
+        });
+        let stderr_handle = child.stderr.take().map(|err_pipe| {
+            thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = err_pipe.take(256 * 1024).read_to_end(&mut buf);
+                buf
+            })
+        });
+
         let deadline =
             Instant::now() + Duration::from_millis(self.policy.max_wall_ms.saturating_add(1_500));
-        loop {
+        let exit_status = loop {
             match child.try_wait() {
-                Ok(Some(_status)) => break,
+                Ok(Some(status)) => break status,
                 Ok(None) => {
                     if Instant::now() >= deadline {
                         let _ = child.kill();
                         let _ = child.wait();
+                        if let Some(h) = stdout_handle {
+                            let _ = h.join();
+                        }
+                        if let Some(h) = stderr_handle {
+                            let _ = h.join();
+                        }
                         let mode = match &parent_job_tag {
                             Some(tag) => tag.clone(),
                             None => "os-child-process".to_string(),
@@ -537,15 +560,19 @@ impl AegisIsolatedRunner {
                 }
                 Err(e) => {
                     let _ = child.kill();
+                    let _ = child.wait();
                     return Err(SandboxError::WorkerFailed(format!("wait worker: {e}")));
                 }
             }
-        }
+        };
 
-        let output = child
-            .wait_with_output()
-            .map_err(|e| SandboxError::WorkerFailed(format!("collect worker output: {e}")))?;
-        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stdout_bytes = stdout_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        let stderr_bytes = stderr_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        let stdout = String::from_utf8_lossy(&stdout_bytes);
         let first_line = stdout.lines().next().unwrap_or("").trim();
 
         let combine_mode = |worker_mode: &str| -> String {
@@ -645,10 +672,10 @@ impl AegisIsolatedRunner {
             return Err(SandboxError::WorkerFailed(err_msg.to_string()));
         }
 
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
         Err(SandboxError::WorkerFailed(format!(
             "worker exited with {}: {}",
-            output.status,
+            exit_status,
             stderr.trim()
         )))
     }

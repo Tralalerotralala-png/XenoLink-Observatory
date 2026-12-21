@@ -286,15 +286,17 @@ fn run_seti_scan(args: &[String]) {
             min_snr,
             fft_size,
         );
+        let bw_cap_hz = (stamp.channel_bw_hz * 1.5).clamp(15.0, 100.0);
         println!(
-            "  Captured {} IQ samples (bin BW={:.2} Hz) -> {} peak(s) >= {:.1}x median",
+            "  Captured {} IQ samples (bin BW={:.2} Hz, bw_cap={:.2} Hz) -> {} peak(s) >= {:.1}σ MAD",
             stamp.sample_count,
             stamp.channel_bw_hz,
+            bw_cap_hz,
             hits.len(),
             min_snr
         );
         for hit in hits.iter().take(10) {
-            let v = Blc1VerificationFilter::verify(hit, &hits, min_snr);
+            let v = Blc1VerificationFilter::verify_with_max_bw(hit, &[], min_snr, bw_cap_hz);
             println!(
                 "  {} {:.6} MHz | SNR={:.2} | drift={:+.3} Hz/s -> {:?}",
                 hit.id, hit.freq_mhz, hit.snr, hit.drift_hz_per_s, v
@@ -318,7 +320,7 @@ fn run_seti_scan(args: &[String]) {
         .unwrap_or_else(|e| fail_exit(e));
         let mut rfi_catalog: Vec<NarrowbandHit> = Vec::new();
         if let Some(off_path) = get_flag_value(args, "--off-source-iq") {
-            let (off_hits, off_stamp) = hardware::parse_iq_cu8_file_with_fft(
+            let (mut off_hits, off_stamp) = hardware::parse_iq_cu8_file_with_fft(
                 Path::new(&off_path),
                 freq_mhz,
                 f64::from(sample_rate_hz),
@@ -326,6 +328,10 @@ fn run_seti_scan(args: &[String]) {
                 fft_size,
             )
             .unwrap_or_else(|e| fail_exit(e));
+            for off in &mut off_hits {
+                off.seen_in_on_source = false;
+                off.seen_in_off_source = true;
+            }
             let tol_mhz = (stamp.channel_bw_hz.max(off_stamp.channel_bw_hz) * 2.0) / 1e6;
             for hit in &mut hits {
                 if off_hits
@@ -343,14 +349,21 @@ fn run_seti_scan(args: &[String]) {
             );
             rfi_catalog = off_hits;
         }
+        let bw_cap_hz = (stamp.channel_bw_hz * 1.5).clamp(15.0, 100.0);
         println!(
-            "  Loaded {} IQ samples (bin BW={:.2} Hz) -> {} peak(s)",
+            "  Loaded {} IQ samples (bin BW={:.2} Hz, bw_cap={:.2} Hz) -> {} peak(s)",
             stamp.sample_count,
             stamp.channel_bw_hz,
+            bw_cap_hz,
             hits.len()
         );
         for hit in hits.iter().take(10) {
-            let v = Blc1VerificationFilter::verify(hit, &rfi_catalog, min_snr);
+            let v = Blc1VerificationFilter::verify_with_max_bw(
+                hit,
+                &rfi_catalog,
+                min_snr,
+                bw_cap_hz,
+            );
             println!(
                 "  {} {:.6} MHz | SNR={:.2} | drift={:+.3} Hz/s | off_src={} -> {:?}",
                 hit.id, hit.freq_mhz, hit.snr, hit.drift_hz_per_s, hit.seen_in_off_source, v
@@ -622,7 +635,7 @@ fn run_field_watch(args: &[String]) {
     );
 
     let station_a = SightlineRay::from_az_el([0.0, 0.0, 0.0], 45.0, 35.264);
-    let station_b = SightlineRay::from_az_el([2000.0, 0.0, 0.0], 135.0, 35.264);
+    let station_b = SightlineRay::from_az_el([2000.0, 0.0, 0.0], 315.0, 35.264);
     if let Some(pos) = triangulate_3d(&[station_a, station_b]) {
         println!(
             "  3D ENU fix: E={:.1} m, N={:.1} m, Alt={:.1} m",
@@ -751,11 +764,14 @@ fn run_entropy_epoch(args: &[String]) {
             label, report.epoch_id, mode_str, report.completed_trials
         );
         println!(
-            "  Active Z: {:+.3} | rho: {:+.4} | Corr Z: {:+.3} | Control Z: {:+.3} | >=5σ: {}",
+            "  Active Z: {:+.3} | rho: {:+.4} | Corr Z: {:+.3} | Control Z: {:+.3} | trial_SD: {:.2}/{:.2} | cal_ok: {} | >=5σ: {}",
             report.raw_stouffer_z,
             report.lag1_autocorrelation,
             report.autocorr_corrected_z,
             report.control_corrected_z,
+            report.empirical_trial_sd,
+            report.control_empirical_sd,
+            report.calibration_ok,
             report.significant_after_controls
         );
     }

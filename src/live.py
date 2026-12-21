@@ -7,6 +7,7 @@ import json
 import math
 import os
 import pathlib
+import signal
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -21,6 +22,20 @@ STALE_SECONDS = {
     "proton": 1800,
     "mag": 1800,
 }
+
+
+def resolve_data_root():
+    override = os.environ.get("XENOLINK_DATA_DIR", "").strip()
+    if override:
+        return pathlib.Path(override).expanduser()
+    if sys.platform == "win32":
+        return pathlib.Path.home() / "Documents" / "XenoLink"
+    legacy = pathlib.Path.home() / "Documents" / "XenoLink"
+    if legacy.exists():
+        return legacy
+    xdg = os.environ.get("XDG_DATA_HOME", "").strip()
+    base = pathlib.Path(xdg).expanduser() if xdg else pathlib.Path.home() / ".local" / "share"
+    return base / "xenolink"
 
 
 def now():
@@ -152,9 +167,8 @@ def main(argv=None):
     if not 1 <= minutes <= 1440:
         sys.exit("Usage: xenolink live [1-1440 minutes]")
 
-    folder = (
-        pathlib.Path.home() / "Documents" / "XenoLink" / now().strftime("%Y%m%dT%H%M%S%fZ")
-    )
+    base_dir = resolve_data_root()
+    folder = base_dir / now().strftime("%Y%m%dT%H%M%S%fZ")
     folder.mkdir(parents=True)
     print(f"Monitoring for {minutes} min | PID {os.getpid()} | {folder}", flush=True)
     print(
@@ -168,6 +182,15 @@ def main(argv=None):
     (folder / "session.json").write_text(
         json.dumps({"minutes": minutes, "pid": os.getpid()}), encoding="utf8"
     )
+    stop_flag = {"requested": False}
+
+    def _on_signal(_signum, _frame):
+        stop_flag["requested"] = True
+
+    signal.signal(signal.SIGINT, _on_signal)
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, _on_signal)
+
     seen = set()
     start = time.monotonic()
     with (
@@ -176,9 +199,13 @@ def main(argv=None):
     ):
         for tick in range(minutes + 1):
             deadline = start + 60 * tick
-            while time.monotonic() < deadline and not (folder / "stop.request").exists():
+            while (
+                time.monotonic() < deadline
+                and not stop_flag["requested"]
+                and not (folder / "stop.request").exists()
+            ):
                 time.sleep(max(0, min(1, deadline - time.monotonic())))
-            if (folder / "stop.request").exists():
+            if stop_flag["requested"] or (folder / "stop.request").exists():
                 print("Stopped by request.", flush=True)
                 break
             jobs = {name: pool.submit(fetch, name, folder) for name in ALL_FEEDS}

@@ -46,16 +46,35 @@ def _track_drifting_signal(power, fch1, foff, tsamp):
     row_scale = np.where(row_mad > 0.0, row_mad * 1.4826, 1.0)
     snr = np.nan_to_num((power - row_med) / row_scale, nan=-1e9)
 
-    k = min(32, n_chans)
-    top_first = np.argpartition(snr[0], -k)[-k:]
-    top_last = np.argpartition(snr[-1], -k)[-k:]
-    # Also include each row's global max at endpoints in case of ties.
+    def _top_peaks_nms(row_snr, max_peaks=32, min_sep=8):
+        pool_k = min(max_peaks * 12, row_snr.shape[0])
+        cand = np.argpartition(row_snr, -pool_k)[-pool_k:]
+        order = cand[np.argsort(row_snr[cand])[::-1]]
+        chosen = []
+        for idx in order:
+            idx_i = int(idx)
+            if all(abs(idx_i - prev) >= min_sep for prev in chosen):
+                chosen.append(idx_i)
+                if len(chosen) >= max_peaks:
+                    break
+        return chosen if chosen else [int(np.argmax(row_snr))]
+
+    top_first = _top_peaks_nms(snr[0], max_peaks=min(32, n_chans), min_sep=8)
+    top_last = _top_peaks_nms(snr[-1], max_peaks=min(32, n_chans), min_sep=8)
     t_frac = np.linspace(0.0, 1.0, n_rows)
+    total_span_s = max(float(seconds[-1] - seconds[0]), 1e-6)
+    max_drift_bins = (
+        int(np.ceil((50.0 * total_span_s) / abs(foff_hz))) + 2
+        if abs(foff_hz) > 1e-9
+        else n_chans
+    )
 
     best_score = -np.inf
     best_bins = peaks
     for b0 in top_first:
         for b1 in top_last:
+            if abs(b1 - b0) > max_drift_bins:
+                continue
             interp = np.rint(b0 + (b1 - b0) * t_frac).astype(np.int64)
             interp = np.clip(interp, 0, n_chans - 1)
             # Allow ±1 bin local refinement per row along the candidate track.

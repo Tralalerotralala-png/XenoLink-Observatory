@@ -60,7 +60,16 @@ cargo build --release --locked
 ./target/release/xenolink gui
 ```
 
-Automated Windows and Linux release archives are built and checksummed by [`.github/workflows/release.yml`](../.github/workflows/release.yml) whenever a `v*` tag is pushed.
+To package the standalone Linux desktop, use Python 3.14 with Tk and run these commands in a virtual environment.
+
+```bash
+python -m pip install -r tools/requirements.txt
+bash tools/build_linux.sh
+tar -xzf dist/xenolink-linux-x86_64.tar.gz
+./xenolink-linux-x86_64/XenoLink --smoke-test
+```
+
+Windows and Linux builds are tested, checksummed and staged as a release draft by [`.github/workflows/release.yml`](../.github/workflows/release.yml) whenever a `v*` tag is pushed.
 
 ## Verification
 
@@ -71,7 +80,7 @@ Automated Windows and Linux release archives are built and checksummed by [`.git
 
 | Path | Role |
 | --- | --- |
-| `src/gui.py`, `src/windows.py` | Tk Geoscape interface, `(?)` tooltips, session discovery and one-file Windows entry point |
+| `src/gui.py`, `src/windows.py` | Tk Geoscape interface, `(?)` tooltips, session discovery and shared one-file desktop entry point |
 | `src/live.py`, `src/voyager.py` | 6-feed NOAA/NASA poller and Blimpy/TurboSETI HDF5 filterbank analyzer |
 | `src/hardware.rs` | Radix-2 Cooley-Tukey FFT, `rtl_tcp`, `dump1090` HTTP 200 client, OS/device entropy and CSV parsers |
 | `src/main.rs`, `src/lib.rs` | CLI, `--simulate` gating, embedded scripts, module exports and helpers |

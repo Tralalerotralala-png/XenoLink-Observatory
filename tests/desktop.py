@@ -84,7 +84,10 @@ with tempfile.TemporaryDirectory() as tmp:
             ]
 
         with (
-            patch.dict(os.environ, {"USERPROFILE": tmp}),
+            patch.dict(
+                os.environ,
+                {"USERPROFILE": tmp, "HOME": tmp, "XENOLINK_DATA_DIR": str(gui.HOME)},
+            ),
             patch.object(gui, "active", owned),
         ):
             app.minutes.set("2")
