@@ -20,7 +20,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 import psutil
-from PIL import Image, ImageTk
+from PIL import Image
 
 try:
     import winsound
@@ -39,6 +39,13 @@ def asset_bytes(name):
 
 def brand(name):
     return Image.open(io.BytesIO(asset_bytes(name)))
+
+
+def tk_photo(image):
+    """Use Tk's PNG decoder even when Pillow lacks its optional Tk extension."""
+    with io.BytesIO() as buffer:
+        image.save(buffer, format="PNG", compress_level=1)
+        return tk.PhotoImage(data=buffer.getvalue(), format="png")
 
 
 def apply_dark_titlebar(win):
@@ -1030,12 +1037,12 @@ class App:
         root.title("XenoLink  //  Geoscape Observatory")
         ico = brand("xenolink.ico").convert("RGBA")
         self.icons = [
-            ImageTk.PhotoImage(ico.resize((n, n), Image.Resampling.LANCZOS))
+            tk_photo(ico.resize((n, n), Image.Resampling.LANCZOS))
             for n in (32, 16, 20, 24, 40, 48, 64, 96, 128, 256)
         ]
         root.iconphoto(True, *self.icons)
         root.bind("<Escape>", lambda _e: self.dismiss_anomaly() if self.anomaly_popup else None)
-        self.word = ImageTk.PhotoImage(
+        self.word = tk_photo(
             brand("wordmark.png").resize((125, 34), Image.Resampling.LANCZOS)
         )
         root.configure(bg=BG)
@@ -2289,7 +2296,7 @@ class App:
                     if img.size != (512, 512) or img.format != "JPEG":
                         raise ValueError
                     size = min(w, h, 512)
-                    self.photo = ImageTk.PhotoImage(
+                    self.photo = tk_photo(
                         img.resize((size, size), Image.Resampling.LANCZOS)
                     )
                     self.photo_key = (path, w, h)
