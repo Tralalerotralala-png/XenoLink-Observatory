@@ -99,7 +99,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cp docs/{geoscape,sun,solar,voyager,demo}.png release-assets/
           (cd release-assets && sha256sum * > SHA256SUMS.txt)
           gh release create "$GITHUB_REF_NAME" release-assets/* --verify-tag --draft \
             --title "XenoLink Observatory $GITHUB_REF_NAME · Windows and Linux" \
