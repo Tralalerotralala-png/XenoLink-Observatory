@@ -3,6 +3,7 @@
 import datetime as dt
 import email.utils
 import hashlib
+import io
 import json
 import math
 import os
@@ -14,14 +15,17 @@ from concurrent.futures import ThreadPoolExecutor
 from urllib.request import urlopen
 
 ALL_FEEDS = ("primary", "secondary", "SDO", "kp", "proton", "mag")
+CLOCK_SKEW_SECONDS = 300
 STALE_SECONDS = {
     "primary": 600,
     "secondary": 600,
-    "SDO": 1800,
-    "kp": 14400,
+    "SDO": 2700,
+    "kp": 25200,
     "proton": 1800,
     "mag": 1800,
 }
+SDO_URL = "https://sdo.gsfc.nasa.gov/assets/img/latest/latest_512_0171.jpg"
+SUVI_URL = "https://services.swpc.noaa.gov/images/animations/suvi/primary/171/latest.png"
 
 
 def resolve_data_root():
@@ -49,19 +53,68 @@ def parse_utc(text):
     return stamp
 
 
+def _fetch_sdo_frame():
+    with urlopen(SDO_URL, timeout=15) as r:
+        data = r.read(2_000_000)
+        stamp = email.utils.parsedate_to_datetime(r.headers["Last-Modified"])
+    if not data.startswith(b"\xff\xd8") or not data.endswith(b"\xff\xd9"):
+        raise ValueError("invalid JPEG")
+    return stamp, data, ".jpg", "NASA SDO AIA 171 Å"
+
+
+def _fetch_suvi_frame():
+    with urlopen(SUVI_URL, timeout=15) as r:
+        raw = r.read(2_000_000)
+        stamp = email.utils.parsedate_to_datetime(r.headers["Last-Modified"])
+    if not raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise ValueError("invalid PNG")
+    try:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(raw)) as img:
+            out = io.BytesIO()
+            img.convert("RGB").resize((512, 512), Image.Resampling.LANCZOS).save(
+                out, format="JPEG", quality=92
+            )
+            return stamp, out.getvalue(), ".jpg", "NOAA GOES SUVI 171 Å"
+    except ImportError:
+        return stamp, raw, ".png", "NOAA GOES SUVI 171 Å"
+
+
 def fetch(name, folder):
     if name == "SDO":
-        with urlopen(
-            "https://sdo.gsfc.nasa.gov/assets/img/latest/latest_512_0171.jpg",
-            timeout=15,
-        ) as r:
-            data = r.read(2_000_000)
-            stamp = email.utils.parsedate_to_datetime(r.headers["Last-Modified"])
-        if not data.startswith(b"\xff\xd8") or not data.endswith(b"\xff\xd9"):
-            raise ValueError("invalid JPEG")
+        sdo_res = None
+        sdo_err = None
+        try:
+            sdo_res = _fetch_sdo_frame()
+        except Exception as err:  # noqa: BLE001
+            sdo_err = err
+
+        chosen = sdo_res
+        need_fallback = sdo_res is None
+        if sdo_res is not None:
+            sdo_age = (now() - sdo_res[0]).total_seconds()
+            if not -CLOCK_SKEW_SECONDS <= sdo_age <= STALE_SECONDS["SDO"]:
+                need_fallback = True
+
+        if need_fallback:
+            try:
+                suvi_res = _fetch_suvi_frame()
+                if sdo_res is None or suvi_res[0] > sdo_res[0]:
+                    chosen = suvi_res
+            except Exception:  # noqa: BLE001
+                if chosen is None and sdo_err is not None:
+                    raise sdo_err
+                if chosen is None:
+                    raise
+
+        stamp, data, ext, source = chosen
         digest = hashlib.sha256(data).hexdigest()
-        (folder / (digest + ".jpg")).write_bytes(data)
-        return stamp, digest, {"sha256": digest, "bytes": len(data)}
+        (folder / (digest + ext)).write_bytes(data)
+        details = {"sha256": digest, "bytes": len(data), "source": source}
+        if ext != ".jpg":
+            details["ext"] = ext
+        return stamp, digest, details
 
     if name == "kp":
         with urlopen(
@@ -147,12 +200,18 @@ def fetch(name, folder):
         timeout=15,
     ) as r:
         rows = json.loads(r.read(2_000_000))
-    row = max(
-        (x for x in rows if x["energy"] == "0.1-0.8nm"), key=lambda x: x["time_tag"]
-    )
+    valid_xrays = [
+        x
+        for x in rows
+        if x.get("energy") == "0.1-0.8nm"
+        and isinstance(x.get("flux"), (int, float))
+        and math.isfinite(x["flux"])
+        and x["flux"] > 0
+    ]
+    if not valid_xrays:
+        raise ValueError("no valid flux rows")
+    row = max(valid_xrays, key=lambda x: x["time_tag"])
     stamp = parse_utc(row["time_tag"])
-    if not math.isfinite(row["flux"]) or row["flux"] <= 0:
-        raise ValueError("invalid flux")
     return stamp, (row["satellite"], stamp), row
 
 
@@ -217,7 +276,7 @@ def main(argv=None):
                     limit = STALE_SECONDS[name]
                     status = (
                         "stale"
-                        if not 0 <= age <= limit
+                        if not -CLOCK_SKEW_SECONDS <= age <= limit
                         else "repeat"
                         if (name, key) in seen
                         else "new"

@@ -1,6 +1,6 @@
 [package]
 name = "xenolink"
-version = "0.6.2"
+version = "0.6.3"
 edition = "2021"
 license-file = "LICENSE"
 description = "Dedicated software to probe for alien, extraterrestrial, and otherworldly contact with strict false-positive vetoes: live NOAA/NASA space weather, rtl_tcp SDR waterfall DSP, dump1090 3D ADS-B cone veto, OS-isolated Aegis sandbox, calibrated hardware entropy epochs, and blinded field protocols"

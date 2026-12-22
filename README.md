@@ -7,7 +7,7 @@
 
 **Dedicated software built to probe for alien, extraterrestrial, and otherworldly contact—without fooling yourself.**
 
-XenoLink Observatory (`v0.6.2`) is a local-first toolkit for Windows and Linux with a desktop app and a command-line interface. It searches for signs of contact across **three distinct frontiers**—deep-space radio signals, unusual events in the sky and on the ground, and unexpected patterns in streams of random bits.
+XenoLink Observatory (`v0.6.3`) is a local-first toolkit for Windows and Linux with a desktop app and a command-line interface. It searches for signs of contact across **three distinct frontiers**—deep-space radio signals, unusual events in the sky and on the ground, and unexpected patterns in streams of random bits.
 
 A promising signal can come from a solar storm, a nearby transmitter, a passing aircraft, or a software artifact. XenoLink helps you check those explanations first. It monitors six live NOAA and NASA space-weather feeds and can use `rtl_tcp` radio receivers and `dump1090` aircraft tracks. You can analyze Blimpy/TurboSETI HDF5 waterfalls, check the analysis against Voyager 1’s recorded radio carrier, test a hardware random number generator for bias, and run two-phase blinded field experiments.
 
@@ -58,7 +58,7 @@ Every panel, Operations Deck button, live telemetry card, and run button in the 
 | Feed | Source & Purpose |
 | :--- | :--- |
 | **GOES primary & secondary X-rays** | [NOAA SWPC](https://services.swpc.noaa.gov/json/goes/primary/xrays-6-hour.json) 0.1–0.8 nm X-ray flux (W/m²) |
-| **SDO AIA 171 Å** | [NASA SDO](https://sdo.gsfc.nasa.gov/assets/img/latest/latest_512_0171.jpg) latest 512 × 512 extreme-UV solar frame (SHA-256 deduplicated) |
+| **SDO AIA / GOES SUVI 171 Å** | [NASA SDO](https://sdo.gsfc.nasa.gov/assets/img/latest/latest_512_0171.jpg) 512 × 512 extreme-UV solar frame with automatic [NOAA GOES SUVI 171 Å](https://services.swpc.noaa.gov/images/animations/suvi/primary/171/latest.png) fallback when SDO is delayed (SHA-256 deduplicated) |
 | **Planetary Kp index** | [NOAA SWPC](https://services.swpc.noaa.gov/products/noaa-planetary-k-index.json) geomagnetic storm index (0–9) |
 | **Integral protons (>=10 MeV)** | [NOAA SWPC](https://services.swpc.nasa.gov/json/goes/primary/integral-protons-1-day.json) GOES solar radiation storm flux |
 | **RTSW Magnetometer (`Bt`/`Bz`)** | [NOAA SWPC](https://services.swpc.nasa.gov/json/rtsw/rtsw_mag_1m.json) DSCOVR/ACE interplanetary magnetic field |

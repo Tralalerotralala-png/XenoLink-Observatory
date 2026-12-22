@@ -975,9 +975,10 @@ GLOBE_INFO_TEXT = (
 )
 
 SUN_INFO_TEXT = (
-    "The latest saved NASA SDO image shows the Sun in extreme ultraviolet at 171 Å. "
-    "Click it to open the original frame. A watch checks for updates once a minute. "
-    "NASA can return the same frame several times. Check its file date and the watch status."
+    "The latest saved NASA SDO (with automatic NOAA GOES SUVI 171 Å fallback when SDO is delayed) "
+    "shows the Sun in extreme ultraviolet at 171 Å. Click it to open the original frame. "
+    "A watch checks for updates once a minute. Feeds can return the same frame several times; "
+    "check its file date and the watch status."
 )
 
 
@@ -1637,12 +1638,15 @@ class App:
             self.draw_anomaly_popup(c, w, h)
             return
 
-        path = self.folder / (row["data"]["sha256"] + ".jpg")
+        ext = row["data"].get("ext", ".jpg")
+        if ext not in (".jpg", ".png"):
+            ext = ".jpg"
+        path = self.folder / (row["data"]["sha256"] + ext)
         avail = max(60, min(w - 28, h - 42, 512))
         try:
             if self.geo_photo_key != (path, avail):
                 with Image.open(path) as img:
-                    if img.size != (512, 512) or img.format != "JPEG":
+                    if img.format not in ("JPEG", "PNG") or img.width != img.height or img.width > 2048:
                         raise ValueError
                     self.geo_photo = tk_photo(
                         img.resize((avail, avail), Image.Resampling.LANCZOS)
@@ -1655,15 +1659,20 @@ class App:
             freshness = "SAVED"
             if last_sdo["status"] == "error":
                 freshness = "FEED ERROR"
-            elif row["status"] == "stale" or (self.worker and not 0 <= time.time() - row["sample"] <= 1800):
-                freshness = "STALE"
             elif self.worker:
-                freshness = row["status"].upper()
+                if row["status"] == "stale" or not -300 <= time.time() - row["sample"] <= 2700:
+                    freshness = "STALE"
+                else:
+                    freshness = row["status"].upper()
+            elif row["status"] == "stale":
+                freshness = "SAVED (STALE)"
+            src_raw = str(row["data"].get("source", ""))
+            src_label = "GOES SUVI 171 Å" if "SUVI" in src_raw.upper() else "SDO 171 Å"
             c.create_text(
                 w / 2,
                 h - 11,
-                text=f"{freshness}  •  SDO 171 Å  •  {time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(row['sample']))}",
-                fill=GOLD if freshness in ("STALE", "FEED ERROR") else DIM,
+                text=f"{freshness}  •  {src_label}  •  {time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(row['sample']))}",
+                fill=GOLD if freshness in ("STALE", "SAVED (STALE)", "FEED ERROR") else DIM,
                 font=(MONO, 7),
             )
         except (ValueError, OSError, Image.DecompressionBombError):
@@ -2534,7 +2543,7 @@ class App:
             )
 
         feed_labels = ["GOES primary", "GOES secondary", "SDO image", "NOAA Kp", "GOES Protons", "RTSW IMF"]
-        stale_limits = [600, 600, 1800, 14400, 1800, 1800]
+        stale_limits = [600, 600, 2700, 25200, 1800, 1800]
         latest_xray = None
 
         for i, feed_key in enumerate(FEEDS):
@@ -2551,11 +2560,13 @@ class App:
                     color = GOLD
                 else:
                     stamp = row["sample"]
-                    if self.worker and time.time() - stamp > stale_limits[i]:
+                    if self.worker and not -300 <= time.time() - stamp <= stale_limits[i]:
                         status = "Stale"
                     if status == "Stale":
                         color = GOLD
                     d = row["data"]
+                    if i == 2 and "SUVI" in str(d.get("source", "")).upper():
+                        name = "GOES SUVI 171Å"
                     if i < 2:
                         name = "GOES-" + str(d.get("satellite", "?"))
                         flag = d.get("electron_contaminaton", d.get("electron_contamination"))
@@ -2651,11 +2662,14 @@ class App:
         self.caption.config(text="Waiting for an SDO image")
         if not row or min(w, h) < 10:
             return
-        path = self.folder / (row["data"]["sha256"] + ".jpg")
+        ext = row["data"].get("ext", ".jpg")
+        if ext not in (".jpg", ".png"):
+            ext = ".jpg"
+        path = self.folder / (row["data"]["sha256"] + ext)
         try:
             if self.photo_key != (path, w, h):
                 with Image.open(path) as img:
-                    if img.size != (512, 512) or img.format != "JPEG":
+                    if img.format not in ("JPEG", "PNG") or img.width != img.height or img.width > 2048:
                         raise ValueError
                     size = min(w, h, 512)
                     self.photo = tk_photo(

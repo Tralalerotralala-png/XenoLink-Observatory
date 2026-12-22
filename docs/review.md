@@ -1,4 +1,4 @@
-# v0.6.2 release review
+# v0.6.3 release review
 
 Windows x64 and Linux x86_64, Rust stable (zero external crates), Python 3.11+ (packaged with CPython 3.14 on both platforms). This is a single-user desktop and CLI application. See [build instructions and recovery steps](build.md) and [privacy and troubleshooting](../README.md#privacy--troubleshooting).
 
@@ -6,7 +6,7 @@ Windows x64 and Linux x86_64, Rust stable (zero external crates), Python 3.11+ (
 
 | Check | Evidence and limits |
 | --- | --- |
-| HTTPS, API access, request rate, encryption in transit | [Solar worker](../src/live.py) uses six fixed NOAA/NASA HTTPS feeds (GOES primary/secondary X-rays, SDO AIA 171 A, Kp, >=10 MeV protons, RTSW magnetometer) with 15-second socket timeouts and one scheduled poll per minute. [Filterbank analyzer](../src/voyager.py) reads local HDF5 files or downloads the pinned Berkeley calibration fixture (30-second timeout, SHA-256 verified). Optional hardware connections use user-selected endpoints and can be unencrypted. Restrict these to trusted networks. Repeated manual downloads remain possible. |
+| HTTPS, API access, request rate, encryption in transit | [Solar worker](../src/live.py) uses six fixed NOAA/NASA HTTPS feeds (GOES primary/secondary X-rays, SDO AIA 171 A with NOAA GOES SUVI 171 A fallback, Kp, >=10 MeV protons, RTSW magnetometer) with 15-second socket timeouts and one scheduled poll per minute. [Filterbank analyzer](../src/voyager.py) reads local HDF5 files or downloads the pinned Berkeley calibration fixture (30-second timeout, SHA-256 verified). Optional hardware connections use user-selected endpoints and can be unencrypted. Restrict these to trusted networks. Repeated manual downloads remain possible. |
 | Input and form validation | [Desktop](../src/gui.py) checks duration, target, finite nonnegative numeric fields, trial counts, record status, image dimensions and digest filenames. CLI arguments are passed as a list. `dump1090` verifies HTTP 200 before parsing. Local HDF5 files support optional `--verify-sha256` / `--verify-voyager`; default downloads always enforce the Voyager SHA-256 digest. |
 | Secrets and environment | No service credentials or environment-specific API keys are required. Packaged workers reset PyInstaller state and inherit the local process environment. Distribution archives exclude local settings and observation directories. |
 | Authentication, password hashing, account sessions, authorization, roles and deletion | No application accounts or remote operators. Files use the current OS user's permissions. Session folders record observations only. A monitor is matched using process identity and start time. |
