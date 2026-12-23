@@ -90,23 +90,22 @@ def fetch(name, folder):
         except Exception as err:  # noqa: BLE001
             sdo_err = err
 
-        chosen = sdo_res
-        need_fallback = sdo_res is None
-        if sdo_res is not None:
-            sdo_age = (now() - sdo_res[0]).total_seconds()
-            if not -CLOCK_SKEW_SECONDS <= sdo_age <= STALE_SECONDS["SDO"]:
-                need_fallback = True
+        checked = now()
 
-        if need_fallback:
+        def frame_priority(frame):
+            age = (checked - frame[0]).total_seconds()
+            plausible = age >= -CLOCK_SKEW_SECONDS
+            return plausible and age <= STALE_SECONDS["SDO"], plausible, -abs(age)
+
+        chosen = sdo_res
+        if sdo_res is None or not frame_priority(sdo_res)[0]:
             try:
                 suvi_res = _fetch_suvi_frame()
-                if sdo_res is None or suvi_res[0] > sdo_res[0]:
+                if chosen is None or frame_priority(suvi_res) > frame_priority(chosen):
                     chosen = suvi_res
-            except Exception:  # noqa: BLE001
-                if chosen is None and sdo_err is not None:
-                    raise sdo_err
+            except Exception:  # noqa: BLE001 - retain a usable stale frame
                 if chosen is None:
-                    raise
+                    raise sdo_err from None
 
         stamp, data, ext, source = chosen
         digest = hashlib.sha256(data).hexdigest()
