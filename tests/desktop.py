@@ -1,5 +1,6 @@
 """Desktop smoke test. Uses a private observation directory, never stops an existing worker."""
 
+import json
 import os
 import sys
 import tempfile
@@ -10,6 +11,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 import gui  # noqa: E402
+import live  # noqa: E402
 
 exe = ROOT / "target/release" / ("xenolink.exe" if sys.platform == "win32" else "xenolink")
 root = gui.tk.Tk()
@@ -95,7 +97,37 @@ with tempfile.TemporaryDirectory() as tmp:
         if key == "field-watch":
             assert "BackgroundOrVetoed" in result
         print(key, "OK", flush=True)
+    # A once-fresh saved frame must age out, and a newer failed poll must
+    # remain visible alongside the retained frame.
+    current = live.now()
+    saved = gui.HOME / (current - live.dt.timedelta(hours=2)).strftime("%Y%m%dT%H%M%S%fZ")
+    saved.mkdir()
+    stamp = (current - live.dt.timedelta(hours=2)).isoformat()
+    frame = {
+        "feed": "SDO", "status": "new", "poll": 0, "stamp": stamp, "checked": stamp,
+        "data": {"sha256": "a" * 64},
+    }
+    failed = {"feed": "SDO", "status": "error", "poll": 1, "checked": stamp}
+    (saved / "monitor.jsonl").write_text(
+        "".join(json.dumps(row) + "\n" for row in (frame, failed)), encoding="utf-8"
+    )
+    gui.Image.new("RGB", (16, 16)).save(saved / ("a" * 64 + ".jpg"))
     app.nav["live"].invoke()
+    app.select(saved)
+    caption, warning = app.solar_image_caption(app.rows[0])
+    assert warning and "STALE" in caption and "FEED ERROR" in caption and "UTC" in caption
+
+    # A future-dated NASA response cannot supersede a fresh NOAA fallback.
+    nasa = (current + live.dt.timedelta(hours=1), b"nasa", ".jpg", "NASA")
+    noaa = (current - live.dt.timedelta(minutes=2), b"noaa", ".jpg", "NOAA")
+    with (
+        patch.object(live, "now", return_value=current),
+        patch.object(live, "_fetch_sdo_frame", return_value=nasa),
+        patch.object(live, "_fetch_suvi_frame", return_value=noaa),
+    ):
+        stamp, _, data = live.fetch("SDO", saved)
+        assert stamp == noaa[0] and data["source"] == "NOAA"
+
     if "--network" in sys.argv:
         discover = gui.active
 
@@ -112,11 +144,13 @@ with tempfile.TemporaryDirectory() as tmp:
             patch.object(gui, "active", owned),
         ):
             app.nav["geoscape"].invoke()
+            app.workers = owned()
             app.geo_minutes.set("2")
             app.solar_quick_btn.invoke()
             assert app.view_mode == "sun"
             monitor = app.monitor
-            wait_for(lambda: app.worker and len(app.rows) >= 3)
+            wait_for(lambda: app.worker and {r["feed"] for r in app.rows} == set(live.ALL_FEEDS))
+            assert app.folder != saved
             assert app.worker[0].ppid() == monitor.pid and app.folder.parent == gui.HOME
             print(
                 "test worker",

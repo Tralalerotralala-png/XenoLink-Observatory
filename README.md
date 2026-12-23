@@ -7,7 +7,7 @@
 
 **Dedicated software built to probe for alien, extraterrestrial, and otherworldly contact—without fooling yourself.**
 
-XenoLink Observatory (`v0.6.3`) is a local-first toolkit for Windows and Linux with a desktop app and a command-line interface. It searches for signs of contact across **three distinct frontiers**—deep-space radio signals, unusual events in the sky and on the ground, and unexpected patterns in streams of random bits.
+XenoLink Observatory (`v0.6.4`) is a local-first toolkit for Windows and Linux with a desktop app and a command-line interface. It searches for signs of contact across **three distinct frontiers**—deep-space radio signals, unusual events in the sky and on the ground, and unexpected patterns in streams of random bits.
 
 A promising signal can come from a solar storm, a nearby transmitter, a passing aircraft, or a software artifact. XenoLink helps you check those explanations first. It monitors six live NOAA and NASA space-weather feeds and can use `rtl_tcp` radio receivers and `dump1090` aircraft tracks. You can analyze Blimpy/TurboSETI HDF5 waterfalls, check the analysis against Voyager 1’s recorded radio carrier, test a hardware random number generator for bias, and run two-phase blinded field experiments.
 
