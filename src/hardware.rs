@@ -719,11 +719,21 @@ pub fn fetch_dump1090_aircraft(addr: &str) -> Result<Vec<AircraftTrack>, String>
         .or_else(|| response.split_once("\n\n"))
         .ok_or_else(|| "invalid HTTP response from dump1090".to_string())?;
     let status_line = headers.lines().next().unwrap_or("");
-    if !status_line.contains(" 200") {
+    if !dump1090_http_status_is_ok(status_line) {
         return Err(format!("dump1090 returned non-200 HTTP status: '{status_line}'"));
     }
 
     parse_dump1090_json_tracks(body)
+}
+
+/// Accepts only an HTTP status line whose second token is exactly `200`.
+/// Substring matches such as `HTTP/1.1 404 Not Found 200` are rejected.
+fn dump1090_http_status_is_ok(status_line: &str) -> bool {
+    let mut tokens = status_line.split_whitespace();
+    match (tokens.next(), tokens.next()) {
+        (Some(version), Some(code)) => version.starts_with("HTTP/") && code == "200",
+        _ => false,
+    }
 }
 
 /// Convenience wrapper returning total aircraft count from `dump1090`.
@@ -1459,5 +1469,29 @@ mod tests {
         let err = fetch_dump1090_adsb(&addr).unwrap_err();
         server.join().unwrap();
         assert!(err.contains("non-200"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn dump1090_rejects_404_status_line_containing_200() {
+        assert!(!dump1090_http_status_is_ok("HTTP/1.1 404 Not Found 200"));
+        assert!(dump1090_http_status_is_ok("HTTP/1.0 200 OK"));
+        assert!(dump1090_http_status_is_ok("HTTP/1.1 200"));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut req = [0u8; 256];
+            let _ = sock.read(&mut req);
+            let resp = "HTTP/1.1 404 Not Found 200\r\nContent-Type: application/json\r\n\r\n{\"aircraft\":[]}";
+            sock.write_all(resp.as_bytes()).unwrap();
+        });
+        let err = fetch_dump1090_adsb(&addr).unwrap_err();
+        server.join().unwrap();
+        assert!(err.contains("non-200"), "unexpected error: {err}");
+        assert!(
+            err.contains("404 Not Found 200"),
+            "expected the spoofed status line in the error: {err}"
+        );
     }
 }
