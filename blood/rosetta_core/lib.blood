@@ -1,0 +1,232 @@
+namespace rosetta_compiler
+
+// Blood rewrite of pure helpers from src/rosetta_compiler.rs (xenolink):
+// primality, semiprime factoring, SKI bit coding, bit/byte packing, SETV handshake order.
+// File I/O, SHA-256 quorum, TCP and the OS sandbox stay Rust.
+
+pub const OP_I: u8 = 0
+pub const OP_K: u8 = 1
+pub const OP_S: u8 = 2
+pub const OP_APP: u8 = 3
+
+@derive(Copy)
+pub enum Stage { Idle, Presence, Recognition, Position, Mimicry, Orientation, Intention }
+
+pub struct DecodedOps {
+    ops: Vec<u8>,
+    consumed: u64,
+}
+
+pub fn is_prime(n: u64) -> bool {
+    if n < 2 { return false }
+    if n == 2 || n == 3 { return true }
+    if n % 2 == 0 || n % 3 == 0 { return false }
+    let i: u64 = 5
+    while i * i <= n {
+        if n % i == 0 || n % (i + 2) == 0 { return false }
+        i = i + 6
+    }
+    true
+}
+
+/// Same search order as RosettaCompiler::factor_semiprime: first divisor d with d*d<=n,
+/// accepted only when both d and n/d are prime.
+pub fn factor_semiprime(n: u64) -> Option<(u64, u64)> {
+    let d: u64 = 2
+    while d * d <= n {
+        if n % d == 0 {
+            let other = n / d
+            if is_prime(d) && is_prime(other) { return .Some((d, other)) }
+            return .None
+        }
+        d = d + 1
+    }
+    .None
+}
+
+/// SkiTerm::encode_bits for a postfix op list: I=00, K=01, S=10, App=11.
+pub fn encode_ops(ops: Vec<u8>) -> Vec<bool> {
+    let out = Vec.new<bool>()
+    for op in ops {
+        if op == OP_I {
+            out.push(false); out.push(false)
+        } else if op == OP_K {
+            out.push(false); out.push(true)
+        } else if op == OP_S {
+            out.push(true); out.push(false)
+        } else if op == OP_APP {
+            out.push(true); out.push(true)
+        }
+    }
+    out
+}
+
+/// SkiTerm::decode_bits over a postfix op list, with the same depth cap:
+/// the root App sits at depth 0 and each child descends one level; depth > max_depth fails.
+pub fn decode_ops(bits: Vec<bool>, max_depth: u64) -> Option<DecodedOps> {
+    let ops = Vec.new<u8>()
+    let stack = Vec.new<u64>()   // remaining slots at each open level
+    stack.push(1)
+    let pos: u64 = 0
+    while stack.len() > 0 {
+        let rem = stack.pop() ?? 1
+        if rem > 1 { stack.push(rem - 1) }
+        if pos + 2 > bits.len() { return .None }   // UnexpectedEof
+        let b0 = bits[pos]
+        let b1 = bits[pos + 1]
+        pos = pos + 2
+        if b0 && b1 {
+            let child_depth = stack.len() + 1
+            if child_depth > max_depth { return .None }     // MaxDepthExceeded
+            ops.push(OP_APP)
+            stack.push(2)
+        } else if b0 {
+            ops.push(OP_S)
+        } else if b1 {
+            ops.push(OP_K)
+        } else {
+            ops.push(OP_I)
+        }
+    }
+    .Some(DecodedOps { ops, consumed: pos })
+}
+
+/// RosettaCompiler::bits_to_bytes: big-endian bit order, last byte zero padded.
+pub fn bits_to_bytes(bits: Vec<bool>) -> Vec<u8> {
+    let bytes = Vec.new<u8>()
+    let i: u64 = 0
+    while i < bits.len() {
+        let b: u8 = 0
+        let k: u8 = 0
+        while k < 8 && i + k.to_u64() < bits.len() {
+            if bits[i + k.to_u64()] { b = b | (1 << (7 - k)) }
+            k = k + 1
+        }
+        bytes.push(b)
+        i = i + 8
+    }
+    bytes
+}
+
+pub fn bytes_to_bits(bytes: Vec<u8>) -> Vec<bool> {
+    let bits = Vec.new<bool>()
+    for b in bytes {
+        let shift: i64 = 7
+        while shift >= 0 {
+            bits.push(((b >> shift.to_u8()) & 1) == 1)
+            shift = shift - 1
+        }
+    }
+    bits
+}
+
+pub fn next_stage(cur: Stage) -> Option<Stage> {
+    match cur {
+        Stage.Idle => .Some(Stage.Presence),
+        Stage.Presence => .Some(Stage.Recognition),
+        Stage.Recognition => .Some(Stage.Position),
+        Stage.Position => .Some(Stage.Mimicry),
+        Stage.Mimicry => .Some(Stage.Orientation),
+        Stage.Orientation => .Some(Stage.Intention),
+        Stage.Intention => .None,
+    }
+}
+
+/// SetvProbeSession::advance accepts only the next stage in Idle->Presence->...->Intention.
+pub fn can_advance(cur: Stage, next: Stage) -> bool {
+    match next_stage(cur) {
+        .Some(expected) => same_stage(expected, next),
+        .None => false,
+    }
+}
+
+fn same_stage(a: Stage, b: Stage) -> bool {
+    match (a, b) {
+        (Stage.Idle, Stage.Idle) => true,
+        (Stage.Presence, Stage.Presence) => true,
+        (Stage.Recognition, Stage.Recognition) => true,
+        (Stage.Position, Stage.Position) => true,
+        (Stage.Mimicry, Stage.Mimicry) => true,
+        (Stage.Orientation, Stage.Orientation) => true,
+        (Stage.Intention, Stage.Intention) => true,
+        _ => false,
+    }
+}
+
+test "is prime checks" {
+    assert !is_prime(0)
+    assert !is_prime(1)
+    assert is_prime(2)
+    assert is_prime(3)
+    assert is_prime(5)
+    assert is_prime(7)
+    assert is_prime(11)
+    assert !is_prime(4)
+    assert !is_prime(9)
+    assert !is_prime(15)
+    assert is_prime(7919)
+}
+
+test "factor semiprime checks" {
+    assert factor_semiprime(6) == Option.Some((2, 3))
+    assert factor_semiprime(15) == Option.Some((3, 5))
+    assert factor_semiprime(21) == Option.Some((3, 7))
+    assert factor_semiprime(9) == Option.Some((3, 3))
+    assert factor_semiprime(12).is_none()
+    assert factor_semiprime(1).is_none()
+}
+
+test "SKI prefix encode/decode roundtrip: ((S K) K) I" {
+    // encode_bits writes App as 11 then the left subtree then the right: prefix order.
+    let ops = Vec.new<u8>()
+    ops.push(OP_APP); ops.push(OP_APP); ops.push(OP_APP)
+    ops.push(OP_S); ops.push(OP_K); ops.push(OP_K); ops.push(OP_I)
+    let bits = encode_ops(ops)
+    assert bits.len() == 14
+    let .Some(d) = decode_ops(bits, 16) else { assert false }
+    assert d.consumed == 14
+    assert d.ops.len() == 7
+    assert d.ops[0] == OP_APP
+    assert d.ops[1] == OP_APP
+    assert d.ops[2] == OP_APP
+    assert d.ops[3] == OP_S
+    assert d.ops[4] == OP_K
+    assert d.ops[5] == OP_K
+    assert d.ops[6] == OP_I
+}
+
+test "decode_ops defends against deep SKI nesting" {
+    let malicious = Vec.new<bool>()
+    for i in 0..200 {
+        malicious.push(true)
+    }
+    assert decode_ops(malicious, 16).is_none()
+    assert decode_ops(malicious, 200).is_none()   // 100 Apps with no leaves -> EOF
+}
+
+test "decode_ops rejects a truncated bitstream" {
+    let bits = Vec.new<bool>()
+    bits.push(true)
+    assert decode_ops(bits, 16).is_none()
+}
+
+test "bits_to_bytes / bytes_to_bits roundtrip" {
+    let bits = Vec.new<bool>()
+    bits.push(true); bits.push(false); bits.push(true)   // 0b10100000 = 160
+    let bytes = bits_to_bytes(bits)
+    assert bytes.len() == 1
+    assert bytes[0] == 160
+    let back = bytes_to_bits(bytes)
+    assert back.len() == 8
+    assert back[0] && !back[1] && back[2] && !back[3] && !back[4] && !back[5] && !back[6] && !back[7]
+}
+
+test "SETV handshake advances strictly in order" {
+    assert !can_advance(Stage.Idle, Stage.Intention)
+    assert can_advance(Stage.Idle, Stage.Presence)
+    assert can_advance(Stage.Presence, Stage.Recognition)
+    assert !can_advance(Stage.Presence, Stage.Position)
+    assert can_advance(Stage.Orientation, Stage.Intention)
+    assert !can_advance(Stage.Intention, Stage.Intention)
+    assert next_stage(Stage.Intention).is_none()
+}

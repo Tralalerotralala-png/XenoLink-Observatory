@@ -1,0 +1,5 @@
+Package {
+    name: "rx_rosetta"
+    version: "0.1.0"
+    entry: "rosetta_compiler.main"
+}

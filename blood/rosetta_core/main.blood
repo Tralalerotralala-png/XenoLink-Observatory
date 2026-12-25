@@ -1,0 +1,88 @@
+namespace rosetta_compiler
+
+fn to_bits(s: str) -> Vec<bool> {
+    let bits = Vec.new<bool>()
+    for b in std.bytes.of_str(s) {
+        if b == 49 { bits.push(true) }
+        else if b == 48 { bits.push(false) }
+    }
+    bits
+}
+
+fn stage_of(n: u64) -> Option<Stage> {
+    match n {
+        0 => .Some(Stage.Idle),
+        1 => .Some(Stage.Presence),
+        2 => .Some(Stage.Recognition),
+        3 => .Some(Stage.Position),
+        4 => .Some(Stage.Mimicry),
+        5 => .Some(Stage.Orientation),
+        6 => .Some(Stage.Intention),
+        _ => .None,
+    }
+}
+
+fn stage_name(s: Stage) -> str {
+    match s {
+        Stage.Idle => "Idle",
+        Stage.Presence => "Presence",
+        Stage.Recognition => "Recognition",
+        Stage.Position => "Position",
+        Stage.Mimicry => "Mimicry",
+        Stage.Orientation => "Orientation",
+        Stage.Intention => "Intention",
+    }
+}
+
+/// CLI: `rosetta_core prime <n>` | `factor <n>` | `stage <0-6>` | `ski <bits>` | `pack <bits>`
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let a = std.os.args()
+        if a.len() < 2 {
+            std.sys.Stdio.eprintln("usage: rosetta_core prime|factor|stage|ski|pack <arg>")
+            return
+        }
+        let arg = a[1]
+        let out = if a[0] == "prime" {
+            std.text.show(is_prime(std.num.parse_u64(arg) ?? 0))
+        } else if a[0] == "factor" {
+            match factor_semiprime(std.num.parse_u64(arg) ?? 0) {
+                .Some(pair) => "${std.text.show(pair.0)} ${std.text.show(pair.1)}",
+                .None => "none",
+            }
+        } else if a[0] == "stage" {
+            match stage_of(std.num.parse_u64(arg) ?? 99) {
+                .Some(cur) => {
+                    let next = next_stage(cur)
+                    let legal = next is .Some(n) && can_advance(cur, n)
+                    match next {
+                        .Some(n) => "${stage_name(cur)} -> ${stage_name(n)} legal=${std.text.show(legal)}",
+                        .None => "${stage_name(cur)} -> end",
+                    }
+                },
+                .None => "unknown stage",
+            }
+        } else if a[0] == "ski" {
+            let bits = to_bits(arg)
+            let encoded = encode_ops({ let o = Vec.new<u8>(); o.push(OP_S); o.push(OP_K); o.push(OP_I); o })
+            match decode_ops(bits, 16) {
+                .Some(d) => "ops=${std.text.show(d.ops.len())} consumed=${std.text.show(d.consumed)} reencoded_bits=${std.text.show(encoded.len())}",
+                .None => "invalid",
+            }
+        } else if a[0] == "pack" {
+            let bits = to_bits(arg)
+            let bytes = bits_to_bytes(bits)
+            let back = bytes_to_bits(bytes)
+            "bytes=${std.text.show(bytes.len())} bits=${std.text.show(back.len())}"
+        } else {
+            "usage: rosetta_core prime|factor|stage|ski|pack <arg>"
+        }
+        std.sys.Stdio.write_out(std.bytes.of_str("${out}\n"))?
+    }
+}
+
+test "to_bits keeps only 0 and 1 characters" {
+    let b = to_bits("1010")
+    assert b.len() == 4
+    assert b[0] && !b[1] && b[2] && !b[3]
+}
