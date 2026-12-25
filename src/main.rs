@@ -5,6 +5,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use xenolink::aegis_sandbox::{
     load_shares_file, save_shares_file, AegisIsolatedRunner, DarkForestGate, SandboxPolicy,
+    AEGIS_MAX_BITS_FILE_BYTES, AEGIS_MAX_PAYLOAD_BITS,
 };
 use xenolink::conjectures::{
     aggressive_spectral_subtraction, classical_taylor_tree_efficiency, compute_chsh_witness,
@@ -800,19 +801,48 @@ fn run_sandbox_test(args: &[String]) {
     }
 
     let custom_bits: Option<Vec<bool>> = if let Some(bstr) = get_flag_value(args, "--bits") {
-        Some(
-            bstr.chars()
-                .filter_map(|c| match c {
-                    '0' => Some(false),
-                    '1' => Some(true),
-                    _ => None,
-                })
-                .collect(),
-        )
+        let mut bits = Vec::new();
+        for c in bstr.chars() {
+            match c {
+                '0' => bits.push(false),
+                '1' => bits.push(true),
+                _ => {}
+            }
+            if bits.len() > AEGIS_MAX_PAYLOAD_BITS {
+                fail_exit(format!(
+                    "--bits payload exceeds Aegis limit of {AEGIS_MAX_PAYLOAD_BITS} bits"
+                ));
+            }
+        }
+        Some(bits)
     } else if let Some(bfile) = get_flag_value(args, "--bits-file") {
-        let raw =
-            std::fs::read(&bfile).unwrap_or_else(|e| fail_exit(format!("read '{bfile}': {e}")));
-        Some(RosettaCompiler::bytes_to_bits(&raw))
+        let meta = std::fs::metadata(&bfile)
+            .unwrap_or_else(|e| fail_exit(format!("read '{bfile}': {e}")));
+        if meta.len() > AEGIS_MAX_BITS_FILE_BYTES as u64 {
+            fail_exit(format!(
+                "bits-file '{bfile}' is {} bytes; Aegis accepts at most {AEGIS_MAX_BITS_FILE_BYTES} bytes before expansion",
+                meta.len()
+            ));
+        }
+        let file = std::fs::File::open(&bfile)
+            .unwrap_or_else(|e| fail_exit(format!("read '{bfile}': {e}")));
+        let mut raw = Vec::new();
+        file.take((AEGIS_MAX_BITS_FILE_BYTES as u64).saturating_add(1))
+            .read_to_end(&mut raw)
+            .unwrap_or_else(|e| fail_exit(format!("read '{bfile}': {e}")));
+        if raw.len() > AEGIS_MAX_BITS_FILE_BYTES {
+            fail_exit(format!(
+                "bits-file '{bfile}' exceeds Aegis limit of {AEGIS_MAX_BITS_FILE_BYTES} bytes before expansion"
+            ));
+        }
+        let bits = RosettaCompiler::bytes_to_bits(&raw);
+        if bits.len() > AEGIS_MAX_PAYLOAD_BITS {
+            fail_exit(format!(
+                "bits-file '{bfile}' expands to {} bits; Aegis limit is {AEGIS_MAX_PAYLOAD_BITS}",
+                bits.len()
+            ));
+        }
+        Some(bits)
     } else {
         None
     };
