@@ -5,28 +5,128 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           components: clippy
       - run: cargo test --locked
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo build --release --locked
       - run: python3 -m py_compile src/gui.py src/live.py src/voyager.py src/windows.py tools/brand.py tools/notices.py tests/desktop.py
+      - name: Install Linux desktop smoke dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y xvfb xauth python3-tk python3-venv
+          python3 -m venv --system-site-packages "$RUNNER_TEMP/ci-venv"
+          "$RUNNER_TEMP/ci-venv/bin/python" -m pip install -r tools/requirements.txt
+          echo "$RUNNER_TEMP/ci-venv/bin" >> "$GITHUB_PATH"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        id: voyager-cache
+        with:
+          path: target/voyager.h5
+          key: voyager-h5-c9a9a54f4140e3754ffb2455fae4eeb2eb70c8207123116ee953e4fce15c36ac
+      - name: Download Voyager fixture
+        if: steps.voyager-cache.outputs.cache-hit != 'true'
+        run: |
+          python - <<'PY'
+          import hashlib
+          import pathlib
+          import urllib.request
+
+          url = (
+              "https://raw.githubusercontent.com/UCBerkeleySETI/turbo_seti/"
+              "3bf61691ca1e6a4cafe773613a760662404ae5c3/voyager_test/"
+              "Voyager1.single_coarse.fine_res.h5"
+          )
+          expected = "c9a9a54f4140e3754ffb2455fae4eeb2eb70c8207123116ee953e4fce15c36ac"
+          max_bytes = 50549228
+          path = pathlib.Path("target/voyager.h5")
+          path.parent.mkdir(parents=True, exist_ok=True)
+          with urllib.request.urlopen(url, timeout=60) as stream:
+              raw = stream.read(max_bytes + 1)
+          if len(raw) > max_bytes:
+              raise SystemExit("Voyager fixture exceeded expected size")
+          digest = hashlib.sha256(raw).hexdigest()
+          if digest != expected:
+              raise SystemExit(f"Voyager fixture SHA-256 mismatch: {digest}")
+          path.write_bytes(raw)
+          PY
+      - name: Verify Voyager fixture
+        run: |
+          python - <<'PY'
+          import hashlib
+          import pathlib
+
+          expected = "c9a9a54f4140e3754ffb2455fae4eeb2eb70c8207123116ee953e4fce15c36ac"
+          path = pathlib.Path("target/voyager.h5")
+          digest = hashlib.sha256(path.read_bytes()).hexdigest()
+          if digest != expected:
+              raise SystemExit(f"Cached Voyager fixture SHA-256 mismatch: {digest}")
+          PY
+      - name: Linux desktop smoke
+        run: xvfb-run -a python -B tests/desktop.py
 
   python-smoke:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.13"
-      - run: python -m pip install --upgrade pip Pillow psutil
+      - run: python -m pip install --upgrade pip
+      - run: python -m pip install -r tools/requirements.txt
       - run: python -m py_compile src/gui.py src/live.py src/voyager.py src/windows.py tools/brand.py tools/notices.py tests/desktop.py
       - run: cargo build --release --locked
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        id: voyager-cache
+        with:
+          path: target/voyager.h5
+          key: voyager-h5-c9a9a54f4140e3754ffb2455fae4eeb2eb70c8207123116ee953e4fce15c36ac
+      - name: Download Voyager fixture
+        if: steps.voyager-cache.outputs.cache-hit != 'true'
+        shell: python
+        run: |
+          import hashlib
+          import pathlib
+          import urllib.request
+
+          url = (
+              "https://raw.githubusercontent.com/UCBerkeleySETI/turbo_seti/"
+              "3bf61691ca1e6a4cafe773613a760662404ae5c3/voyager_test/"
+              "Voyager1.single_coarse.fine_res.h5"
+          )
+          expected = "c9a9a54f4140e3754ffb2455fae4eeb2eb70c8207123116ee953e4fce15c36ac"
+          max_bytes = 50549228
+          path = pathlib.Path("target/voyager.h5")
+          path.parent.mkdir(parents=True, exist_ok=True)
+          with urllib.request.urlopen(url, timeout=60) as stream:
+              raw = stream.read(max_bytes + 1)
+          if len(raw) > max_bytes:
+              raise SystemExit("Voyager fixture exceeded expected size")
+          digest = hashlib.sha256(raw).hexdigest()
+          if digest != expected:
+              raise SystemExit(f"Voyager fixture SHA-256 mismatch: {digest}")
+          path.write_bytes(raw)
+      - name: Verify Voyager fixture
+        shell: python
+        run: |
+          import hashlib
+          import pathlib
+
+          expected = "c9a9a54f4140e3754ffb2455fae4eeb2eb70c8207123116ee953e4fce15c36ac"
+          path = pathlib.Path("target/voyager.h5")
+          digest = hashlib.sha256(path.read_bytes()).hexdigest()
+          if digest != expected:
+              raise SystemExit(f"Cached Voyager fixture SHA-256 mismatch: {digest}")
       - run: python -B tests/desktop.py
