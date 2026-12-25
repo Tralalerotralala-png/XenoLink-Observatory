@@ -149,6 +149,8 @@ def open_path(path):
         sp.Popen(["xdg-open", target])
 
 FEEDS = ("primary", "secondary", "SDO", "kp", "proton", "mag")
+SOLAR_FRAME_MAX_AGE = 2700
+SOLAR_CLOCK_SKEW = 300
 SOLAR_CORE_FEEDS = ("primary", "secondary", "SDO")
 
 TOOLS = {
@@ -1624,14 +1626,20 @@ class App:
             None,
         )
         self.geo_picture = None
-        if not row:
-            active_run = bool(self.worker or self.monitor or self.workers)
-            msg = "FETCHING LATEST NASA SDO / AIA 171 Å FRAME…" if active_run else "NO SOLAR IMAGE LOADED YET"
-            sub = (
-                "Waiting for NASA SDO • Check Solar monitor for feed errors"
-                if active_run
-                else "Click 'RUN SUN WATCH' below to start live monitoring right here"
-            )
+        c.configure(cursor="")
+        starting = self.monitor and self.follow and not self.worker
+        if not row or starting:
+            last_sdo = self.latest_solar_image() if not starting else None
+            active_run = bool(starting or self.worker or self.workers)
+            if last_sdo and last_sdo["status"] == "error":
+                msg = "SOLAR IMAGE FEED UNAVAILABLE"
+                sub = "See Solar monitor for feed errors"
+            elif active_run:
+                msg = "FETCHING LATEST SOLAR IMAGE…"
+                sub = "Waiting for NASA SDO or NOAA GOES SUVI"
+            else:
+                msg = "NO SOLAR IMAGE LOADED YET"
+                sub = "Click 'RUN SUN WATCH' below to start live monitoring"
             c.create_oval(w / 2 - 58, h / 2 - 68, w / 2 + 58, h / 2 + 48, outline="#4a2e08", width=2, dash=(5, 4))
             c.create_text(w / 2, h / 2 - 12, text=msg, fill=GOLD if active_run else DIM, font=(MONO, 9, "bold"))
             c.create_text(w / 2, h / 2 + 12, text=sub, fill=DIM, font=(FONT, 8))
@@ -1655,24 +1663,12 @@ class App:
             c.create_image(w / 2, (h - 18) / 2, image=self.geo_photo)
             c.configure(cursor="hand2")
             self.geo_picture = path
-            last_sdo = next((r for r in reversed(self.rows) if r["feed"] == "SDO"), row)
-            freshness = "SAVED"
-            if last_sdo["status"] == "error":
-                freshness = "FEED ERROR"
-            elif self.worker:
-                if row["status"] == "stale" or not -300 <= time.time() - row["sample"] <= 2700:
-                    freshness = "STALE"
-                else:
-                    freshness = row["status"].upper()
-            elif row["status"] == "stale":
-                freshness = "SAVED (STALE)"
-            src_raw = str(row["data"].get("source", ""))
-            src_label = "GOES SUVI 171 Å" if "SUVI" in src_raw.upper() else "SDO 171 Å"
+            caption, warning = self.solar_image_caption(row)
             c.create_text(
                 w / 2,
                 h - 11,
-                text=f"{freshness}  •  {src_label}  •  {time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(row['sample']))}",
-                fill=GOLD if freshness in ("STALE", "SAVED (STALE)", "FEED ERROR") else DIM,
+                text=caption,
+                fill=GOLD if warning else DIM,
                 font=(MONO, 7),
             )
         except (ValueError, OSError, Image.DecompressionBombError):
@@ -1790,11 +1786,11 @@ class App:
             )
 
     def quick_solar(self, switch_to_sun=True):
-        if switch_to_sun:
-            self.set_view_mode("sun")
         if self.workers or self.monitor:
             if not self.worker:
                 self.follow = True
+            if switch_to_sun:
+                self.set_view_mode("sun")
             return
         try:
             n = int(self.solar_duration_var.get().strip())
@@ -1807,6 +1803,8 @@ class App:
         self.start()
         if not self.monitor:
             return
+        if switch_to_sun:
+            self.set_view_mode("sun")
         self.add_blip(40.01, -105.27, "NOAA-SWPC", GOLD)
         self.add_blip(38.99, -76.85, "SDO-AIA", GOLD)
         self.active_links = []
@@ -2460,8 +2458,9 @@ class App:
                 self.rows, self.bad = load_rows(self.folder)
                 self.sig = sig
                 self.chart()
-                self.draw_image()
         self.worker = match(self.folder, self.workers)
+        if self.key == "live":
+            self.draw_image()
         if self.worker:
             p, minutes, start = self.worker
             if self.solar_duration_var.get() != str(minutes):
@@ -2543,7 +2542,7 @@ class App:
             )
 
         feed_labels = ["GOES primary", "GOES secondary", "SDO image", "NOAA Kp", "GOES Protons", "RTSW IMF"]
-        stale_limits = [600, 600, 2700, 25200, 1800, 1800]
+        stale_limits = [600, 600, SOLAR_FRAME_MAX_AGE, 25200, 1800, 1800]
         latest_xray = None
 
         for i, feed_key in enumerate(FEEDS):
@@ -2560,10 +2559,11 @@ class App:
                     color = GOLD
                 else:
                     stamp = row["sample"]
-                    if self.worker and not -300 <= time.time() - stamp <= stale_limits[i]:
+                    if not -SOLAR_CLOCK_SKEW <= time.time() - stamp <= stale_limits[i]:
                         status = "Stale"
                     if status == "Stale":
                         color = GOLD
+                    current = self.worker and status != "Stale"
                     d = row["data"]
                     if i == 2 and "SUVI" in str(d.get("source", "")).upper():
                         name = "GOES SUVI 171Å"
@@ -2581,21 +2581,21 @@ class App:
                         if flag:
                             color = GOLD
                             status += " (contamination)"
-                            if self.worker:
+                            if current:
                                 self.trigger_anomaly(
                                     f"SOLAR:{name}:CONTAM",
                                     f"{name} electron contamination flagged at {clock(stamp)} UTC",
                                     40.01,
                                     -105.27,
                                 )
-                        if self.worker and flux >= 1e-6:
+                        if current and not flag and flux >= 1e-6:
                             self.trigger_anomaly(
                                 f"SOLAR:{name}:{cls}:{clock(stamp)}",
                                 f"Live {name} flare: {flux:.2e} W/m² ({cls})",
                                 40.01,
                                 -105.27,
                             )
-                        elif self.worker:
+                        elif current and not flag:
                             prior = [r["data"]["flux"] for r in self.rows if r["feed"] == feed_key and r["status"] != "error" and "data" in r][-15:-1]
                             if len(prior) >= 5:
                                 med = statistics.median(prior)
@@ -2611,7 +2611,7 @@ class App:
                         self.live_metrics["kp"] = kp
                         status += f"  Kp={kp:.2f}"
                         self._set_intel("KP", f"{kp:.2f}", RED if kp >= 5.0 else MINT)
-                        if self.worker and kp >= 5.0:
+                        if current and kp >= 5.0:
                             self.trigger_anomaly(
                                 f"SOLAR:KP:{kp:.1f}:{clock(stamp)}",
                                 f"Geomagnetic storm Kp={kp:.2f} (NOAA G1+ threshold)",
@@ -2623,7 +2623,7 @@ class App:
                         self.live_metrics["proton"] = pf
                         status += f"  {pf:.2f} pfu (>=10 MeV)"
                         self._set_intel("PROTON", f"{pf:.1f}", RED if pf >= 10.0 else MINT)
-                        if self.worker and pf >= 10.0:
+                        if current and pf >= 10.0:
                             self.trigger_anomaly(
                                 f"SOLAR:PROTON:{clock(stamp)}",
                                 f"Solar radiation storm >=10 MeV protons: {pf:.1f} pfu (NOAA S1+)",
@@ -2637,7 +2637,7 @@ class App:
                         status += f"  Bt={bt:.1f} nT  Bz={bz:+.1f} nT ({d.get('source', 'RTSW')})"
                         alert = bz <= -10.0 or bt >= 15.0
                         self._set_intel("IMF", f"{bt:.1f}/{bz:+.1f}", RED if alert else MINT)
-                        if self.worker and alert:
+                        if current and alert:
                             self.trigger_anomaly(
                                 f"SOLAR:IMF:{clock(stamp)}",
                                 f"Interplanetary shock/southward IMF: Bt={bt:.1f} nT, Bz={bz:+.1f} nT",
@@ -2650,6 +2650,27 @@ class App:
 
         self.live_metrics["xray"] = latest_xray
 
+    def latest_solar_image(self):
+        return next((r for r in reversed(self.rows) if r["feed"] == "SDO"), None)
+
+    def solar_image_caption(self, row):
+        last = self.latest_solar_image()
+        stale = row["status"] == "stale" or not (
+            -SOLAR_CLOCK_SKEW <= time.time() - row["sample"] <= SOLAR_FRAME_MAX_AGE
+        )
+        failed = last["status"] == "error"
+        if stale:
+            freshness = "STALE"
+        elif self.worker and not failed:
+            freshness = row["status"].upper()
+        else:
+            freshness = "SAVED"
+        if failed:
+            freshness += " • FEED ERROR"
+        source = "GOES SUVI 171 Å" if "SUVI" in str(row["data"].get("source", "")).upper() else "SDO 171 Å"
+        stamp = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(row["sample"]))
+        return f"{freshness}  •  {source}  •  File updated {stamp}", stale or failed
+
     def draw_image(self):
         c = self.image
         w, h = c.winfo_width(), c.winfo_height()
@@ -2659,7 +2680,12 @@ class App:
         )
         self.picture = None
         c.delete("all")
-        self.caption.config(text="Waiting for an SDO image")
+        last = self.latest_solar_image()
+        failed = last and last["status"] == "error"
+        self.caption.config(
+            text="Solar image feed unavailable" if failed else "Waiting for a solar image",
+            fg=GOLD if failed else DIM,
+        )
         if not row or min(w, h) < 10:
             return
         ext = row["data"].get("ext", ".jpg")
@@ -2679,7 +2705,8 @@ class App:
             c.create_image(w / 2, h / 2, image=self.photo)
             c.configure(cursor="hand2")
             self.picture = path
-            self.caption.config(text="Latest saved frame   /   Click to open")
+            caption, warning = self.solar_image_caption(row)
+            self.caption.config(text=caption, fg=GOLD if warning else DIM)
         except (ValueError, OSError, Image.DecompressionBombError):
             self.caption.config(text="Frame missing or unreadable")
 
@@ -2923,6 +2950,7 @@ class App:
             return
         if key == "live":
             self.live.pack(fill="both", expand=True)
+            self.draw_image()
             return
         for widget in self.tools.winfo_children():
             widget.destroy()

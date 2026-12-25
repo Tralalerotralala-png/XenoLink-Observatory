@@ -1,6 +1,6 @@
 # Build and test
 
-Use stable Rust with Cargo. The Rust engine has no third-party crate dependencies. Its offline verification commands work without Python.
+Use stable Rust 1.88 or newer with Cargo. The minimum supported version is declared as `rust-version` in `Cargo.toml` because the engine uses APIs stabilized in Rust 1.88, including `slice::as_chunks`. The Rust engine has no third-party crate dependencies. Its offline verification commands work without Python.
 
 ```powershell
 cargo test --locked

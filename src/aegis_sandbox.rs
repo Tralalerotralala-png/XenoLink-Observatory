@@ -33,6 +33,44 @@ impl Default for SandboxPolicy {
     }
 }
 
+/// Parent write and worker read share this stdin frame bound.
+pub const AEGIS_WORKER_STDIN_LIMIT: usize = 1024 * 1024;
+
+/// Bytes reserved for the policy header, declared bit count, and framing newlines.
+const AEGIS_WORKER_HEADER_BUDGET: usize = 256;
+
+/// Largest ASCII `0`/`1` payload that still fits in [`AEGIS_WORKER_STDIN_LIMIT`].
+pub const AEGIS_MAX_PAYLOAD_BITS: usize = AEGIS_WORKER_STDIN_LIMIT - AEGIS_WORKER_HEADER_BUDGET;
+
+/// Largest `--bits-file` whose 8-bit expansion still fits in [`AEGIS_MAX_PAYLOAD_BITS`].
+pub const AEGIS_MAX_BITS_FILE_BYTES: usize = AEGIS_MAX_PAYLOAD_BITS / 8;
+
+fn encode_worker_request(policy: &SandboxPolicy, bits: &[bool]) -> Result<String, SandboxError> {
+    if bits.len() > AEGIS_MAX_PAYLOAD_BITS {
+        return Err(SandboxError::WorkerFailed(format!(
+            "payload has {} bits; Aegis worker frame allows at most {AEGIS_MAX_PAYLOAD_BITS}",
+            bits.len()
+        )));
+    }
+    let bit_str: String = bits.iter().map(|&b| if b { '1' } else { '0' }).collect();
+    let req = format!(
+        "{} {} {} {} {}\n{}\n",
+        policy.max_steps,
+        policy.max_ast_nodes,
+        policy.max_decode_depth,
+        policy.max_wall_ms,
+        bits.len(),
+        bit_str
+    );
+    if req.len() > AEGIS_WORKER_STDIN_LIMIT {
+        return Err(SandboxError::WorkerFailed(format!(
+            "encoded worker request is {} bytes; limit is {AEGIS_WORKER_STDIN_LIMIT}",
+            req.len()
+        )));
+    }
+    Ok(req)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SandboxError {
     FuelExhausted { steps: usize },
@@ -467,6 +505,7 @@ impl AegisIsolatedRunner {
     }
 
     pub fn run_isolated(&self, bits: &[bool]) -> Result<ExecutionReport, SandboxError> {
+        let req = encode_worker_request(&self.policy, bits)?;
         let exe = std::env::current_exe()
             .map_err(|e| SandboxError::WorkerFailed(format!("locate current_exe: {e}")))?;
 
@@ -498,18 +537,24 @@ impl AegisIsolatedRunner {
         #[cfg(not(windows))]
         let parent_job_tag: Option<String> = None;
 
-        if let Some(mut stdin) = child.stdin.take() {
-            let bit_str: String = bits.iter().map(|&b| if b { '1' } else { '0' }).collect();
-            let req = format!(
-                "{} {} {} {}\n{}\n",
-                self.policy.max_steps,
-                self.policy.max_ast_nodes,
-                self.policy.max_decode_depth,
-                self.policy.max_wall_ms,
-                bit_str
-            );
-            // Ignore broken pipe if worker exited early with a HALT line.
-            let _ = stdin.write_all(req.as_bytes());
+        match child.stdin.take() {
+            Some(mut stdin) => {
+                if let Err(e) = stdin.write_all(req.as_bytes()) {
+                    drop(stdin);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(SandboxError::WorkerFailed(format!(
+                        "write worker stdin: {e}"
+                    )));
+                }
+            }
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(SandboxError::WorkerFailed(
+                    "worker stdin pipe unavailable".into(),
+                ));
+            }
         }
 
         // Drain stdout and stderr concurrently on bounded reader threads before waiting
@@ -949,9 +994,25 @@ fn apply_os_sandbox() -> String {
 pub fn run_worker_main() -> ! {
     let iso_mode = apply_os_sandbox();
 
-    let mut raw = String::new();
-    if let Err(e) = io::stdin().take(1024 * 1024).read_to_string(&mut raw) {
+    let mut raw_bytes = Vec::new();
+    let read_limit = (AEGIS_WORKER_STDIN_LIMIT as u64).saturating_add(1);
+    if let Err(e) = io::stdin().take(read_limit).read_to_end(&mut raw_bytes) {
         println!("HALT worker {iso_mode} read_stdin_failed: {e}");
+        std::process::exit(0);
+    }
+    if raw_bytes.len() > AEGIS_WORKER_STDIN_LIMIT {
+        println!("HALT worker {iso_mode} stdin_oversized");
+        std::process::exit(0);
+    }
+    let raw = match String::from_utf8(raw_bytes) {
+        Ok(s) => s,
+        Err(_) => {
+            println!("HALT worker {iso_mode} stdin_not_utf8");
+            std::process::exit(0);
+        }
+    };
+    if raw.is_empty() || !raw.ends_with('\n') {
+        println!("HALT worker {iso_mode} stdin_truncated");
         std::process::exit(0);
     }
 
@@ -961,7 +1022,7 @@ pub fn run_worker_main() -> ! {
         .split_whitespace()
         .filter_map(|t| t.parse::<u64>().ok())
         .collect();
-    if nums.len() < 4 {
+    if nums.len() != 5 {
         println!("HALT worker {iso_mode} invalid_worker_header");
         std::process::exit(0);
     }
@@ -972,16 +1033,25 @@ pub fn run_worker_main() -> ! {
         max_decode_depth: (nums[2] as usize).clamp(4, 256),
         max_wall_ms: nums[3].clamp(10, 10_000),
     };
+    let declared_bits = nums[4];
 
-    let bit_line = lines.next().unwrap_or("");
-    let bits: Vec<bool> = bit_line
-        .chars()
-        .filter_map(|c| match c {
-            '0' => Some(false),
-            '1' => Some(true),
-            _ => None,
-        })
-        .collect();
+    let Some(bit_line) = lines.next() else {
+        println!("HALT worker {iso_mode} stdin_truncated");
+        std::process::exit(0);
+    };
+    if lines.next().is_some() {
+        println!("HALT worker {iso_mode} stdin_truncated");
+        std::process::exit(0);
+    }
+    if declared_bits > AEGIS_MAX_PAYLOAD_BITS as u64 || bit_line.len() as u64 != declared_bits {
+        println!("HALT worker {iso_mode} stdin_truncated");
+        std::process::exit(0);
+    }
+    if !bit_line.bytes().all(|b| b == b'0' || b == b'1') {
+        println!("HALT worker {iso_mode} invalid_worker_bits");
+        std::process::exit(0);
+    }
+    let bits: Vec<bool> = bit_line.bytes().map(|b| b == b'1').collect();
 
     let vm = AegisVm::new(policy);
     match vm.execute_payload_bits(&bits) {
