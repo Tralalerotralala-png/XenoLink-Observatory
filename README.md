@@ -88,6 +88,8 @@ Every panel, Operations Deck button, live telemetry card, and run button in the 
 
 [Ko-fi](https://ko-fi.com/jukenews) supports general open-source development. Donations are optional and never required.
 
+- **[GoFundMe](https://gofund.me/267a0abd9)** — help me pay for my medical bills (optional and never required).
+
 ## License
 
 XenoLink source is available under the [MIT + NO CLAUDE License (`MITNC-1.0`)](LICENSE) — permissive MIT-style terms for everyone except Anthropic, PBC. Bundled components retain their own licenses. See `ThirdPartyNotices.txt` in the release.
