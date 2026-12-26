@@ -86,7 +86,7 @@ Every panel, Operations Deck button, live telemetry card, and run button in the 
 
 ## Support
 
-[Ko-fi](https://ko-fi.com/jukenews) supports general open-source development. Donations are optional and never required.
+[Ko-fi](https://ko-fi.com/juke) supports general open-source development. Donations are optional and never required.
 
 - **[GoFundMe](https://gofund.me/267a0abd9)** — help me pay for my medical bills (optional and never required).
 
